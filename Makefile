@@ -3,6 +3,9 @@
 #   make tools     编译 C 工具到 build/（wxq / wxdec / wxsql / wxhook.dylib）
 #   make agent     编译发送 agent（build/wxagent.dylib）
 #   make probe     静态自校验：不连微信，验证 Send 槽定位
+#   make setup     一键完整引导（构建 + probe + 安装副本 + 抓钥 + init + 自检）
+#   make setup-keyless  一键免密钥引导（仅构建/注入 wxagent.dylib，验证 ping/resolve）
+#   make doctor    运行环境体检清单（./wxr doctor）
 #   make agent-install  复制并重签一份微信到 ~/Applications/WeChat-wxr.app
 #   make agent-run      带 dylib 启动那份副本
 #   make serve-send     收发与协议服务 :8779（SEND_PORT= / PORT= 可改）
@@ -24,7 +27,7 @@ TOOL_LIBS := $(SQLC)/lib/libsqlcipher.a $(OPENSSL)/lib/libcrypto.a
 CFLAGS    := -O2 -I$(SQLC)/include -I$(OPENSSL)/include
 LDFLAGS   := -framework Security -framework CoreFoundation -lz
 
-.PHONY: all tools agent agent-install agent-run serve-send serve-web serve-mcp app app-run probe test clean dist fmt
+.PHONY: all tools agent agent-install agent-run setup setup-keyless doctor serve-send serve-web serve-mcp app app-run probe test clean dist fmt
 
 all: tools agent
 
@@ -41,11 +44,7 @@ $(BUILD)/wxagent.dylib: tools/wxagent.mm | $(BUILD)
 $(BUILD)/wxprobe: tools/wxagent.mm | $(BUILD)
 	$(CC) -O2 -DWXAGENT_CLI -fobjc-arc -o $@ $< -framework Cocoa -framework Foundation -lc++
 
-hook: build/wxhook.dylib
-
-build/wxhook.dylib: tools/wxhook_dylib.c | build
-	$(CC) -arch arm64 -dynamiclib -O2 -framework CoreFoundation -o $@ $<
-	codesign -f -s - $@
+hook: $(BUILD)/wxhook.dylib
 
 agent: $(BUILD)/wxagent.dylib
 
@@ -59,6 +58,16 @@ agent-install: $(BUILD)/wxagent.dylib
 # 带 dylib 启动副本（先退出正在跑的微信）
 agent-run: $(BUILD)/wxagent.dylib
 	./tools/agent-run.sh
+
+# 一键引导（完整模式 / 免密钥模式）与环境体检
+setup:
+	bash tools/setup-all.sh
+
+setup-keyless:
+	bash tools/setup-all.sh --mode keyless
+
+doctor:
+	./wxr doctor
 
 # 收发与协议服务：控制台 + HTTP/SSE/Webhook（默认 8779，免 DB 密钥）
 serve-send:
@@ -97,9 +106,9 @@ $(BUILD)/wxdec: tools/wxdec.c | $(BUILD)
 $(BUILD)/wxsql: tools/wxsql.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $< $(TOOL_LIBS) $(LDFLAGS)
 
-# 抓钥 dylib：微信主程序是 arm64e，必须同架构
+# 抓钥 dylib：编成 arm64 + arm64e 通用库，兼容不同版本的微信主程序
 $(BUILD)/wxhook.dylib: tools/wxhook_dylib.c | $(BUILD)
-	$(CC) -O2 -arch arm64e -dynamiclib -o $@ $< -framework CoreFoundation
+	$(CC) -O2 -arch arm64 -arch arm64e -dynamiclib -o $@ $< -framework CoreFoundation
 	@codesign -f -s - $@ && echo "signed: $@"
 
 test:

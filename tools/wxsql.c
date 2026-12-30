@@ -3,20 +3,47 @@
 #include <string.h>
 #include <sqlite3.h>
 int sqlite3_key(sqlite3*, const void*, int);
-static int hex2bin(const char *h, unsigned char *o, int n){for(int i=0;i<n;i++){unsigned v;if(sscanf(h+2*i,"%2x",&v)!=1)return -1;o[i]=(unsigned char)v;}return 0;}
+static int hexval(char c){if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;if(c>='A'&&c<='F')return c-'A'+10;return -1;}
+static int hex2bin(const char *h, unsigned char *o, int n){for(int i=0;i<n;i++){int hi=hexval(h[2*i]),lo=hexval(h[2*i+1]);if(hi<0||lo<0)return -1;o[i]=(unsigned char)((hi<<4)|lo);}return 0;}
+static int load_key(const char *arg, unsigned char *out, int *out_len){
+    char line[256];
+    const char *src = arg;
+    int clear_line = 0;
+    if(strcmp(arg, "@stdin") == 0){
+        if(!fgets(line, sizeof line, stdin)) return -1;
+        size_t l = strlen(line);
+        while(l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
+        src = line;
+        clear_line = 1;
+    } else if(strcmp(arg, "@env") == 0 || strcmp(arg, "-") == 0){
+        src = getenv("WXR_DB_KEY");
+    }
+    int rc = -1;
+    if(src){
+        size_t len = strlen(src);
+        if(len >= 2 && len <= 64 && (len % 2) == 0){
+            int kl = (int)(len / 2);
+            if(hex2bin(src, out, kl) == 0){ *out_len = kl; rc = 0; }
+        }
+    }
+    if(clear_line) memset(line, 0, sizeof line);
+    return rc;
+}
 int main(int argc,char**argv){
-    if(argc<3){fprintf(stderr,"usage: %s db keyhex [sql]\n",argv[0]);return 1;}
-    unsigned char key[64]; int kl=strlen(argv[2])/2; if(hex2bin(argv[2],key,kl)){fprintf(stderr,"bad key\n");return 2;}
-    sqlite3 *db=NULL; if(sqlite3_open(argv[1],&db)!=SQLITE_OK){fprintf(stderr,"open failed\n");return 3;}
+    if(argc<3){fprintf(stderr,"usage: %s db <keyhex|@stdin|@env> [sql]\n",argv[0]);return 1;}
+    unsigned char key[32]; int kl=0; if(load_key(argv[2],key,&kl)!=0){fprintf(stderr,"bad key\n");return 2;}
+    sqlite3 *db=NULL; if(sqlite3_open(argv[1],&db)!=SQLITE_OK){fprintf(stderr,"open failed\n");if(db)sqlite3_close(db);memset(key,0,sizeof key);return 3;}
     sqlite3_key(db,key,kl);
+    memset(key,0,sizeof key);
     const char *q = argc>3?argv[3]:"SELECT count(*) FROM sqlite_master";
     sqlite3_stmt *st=NULL; int rc=sqlite3_prepare_v2(db,q,-1,&st,NULL);
-    if(rc!=SQLITE_OK){fprintf(stderr,"prepare rc=%d %s\n",rc,sqlite3_errmsg(db));return 4;}
+    if(rc!=SQLITE_OK){fprintf(stderr,"prepare rc=%d %s\n",rc,sqlite3_errmsg(db));sqlite3_close(db);return 4;}
     while((rc=sqlite3_step(st))==SQLITE_ROW){
         int n=sqlite3_column_count(st);
         for(int i=0;i<n;i++){const unsigned char*t=sqlite3_column_text(st,i);printf("%s%s",i?"|":"",t?(const char*)t:"NULL");}
         printf("\n");
     }
-    if(rc!=SQLITE_DONE) fprintf(stderr,"step rc=%d %s\n",rc,sqlite3_errmsg(db));
-    sqlite3_finalize(st); sqlite3_close(db); return 0;
+    int exit_rc=0;
+    if(rc!=SQLITE_DONE){fprintf(stderr,"step rc=%d %s\n",rc,sqlite3_errmsg(db));exit_rc=5;}
+    sqlite3_finalize(st); sqlite3_close(db); return exit_rc;
 }

@@ -3,20 +3,33 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <CommonCrypto/CommonKeyDerivation.h>
 
 static FILE *g_log;
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void lg(const char *s) {
+    pthread_mutex_lock(&g_log_lock);
     if (!g_log) {
         char p[512];
         const char *t = getenv("TMPDIR");
-        snprintf(p, sizeof p, "%swxkeys.log", t ? t : "/tmp/");
-        g_log = fopen(p, "a");
-        if (!g_log) g_log = stderr;
+        const char *base = (t && t[0]) ? t : "/tmp/";
+        size_t bl = strlen(base);
+        const char *sep = (bl > 0 && base[bl - 1] == '/') ? "" : "/";
+        snprintf(p, sizeof p, "%s%swxkeys.log", base, sep);
+        int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+        g_log = (fd >= 0) ? fdopen(fd, "a") : NULL;
+        if (!g_log) {
+            if (fd >= 0) close(fd);
+            g_log = stderr;
+        }
     }
     fputs(s, g_log);
     fflush(g_log);
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 static void hexcat(char *out, const unsigned char *b, size_t n) {
@@ -47,18 +60,22 @@ int my_pbkdf(CCPBKDFAlgorithm algorithm,
     int r = real(algorithm, password, passwordLen, salt, saltLen, prf, rounds, derivedKey, derivedKeyLen);
 
     char buf[4096];
-    static char h1[4096], h2[4096];
-    size_t n1 = passwordLen < 512 ? passwordLen : 512;
-    size_t n2 = saltLen < 256 ? saltLen : 256;
-    size_t n3 = derivedKeyLen < 512 ? derivedKeyLen : 512;
-    hexcat(h1, (const unsigned char*)password, n1);
-    hexcat(h2, salt, n2);
+    char h1[1025], h2[513];
+    h1[0] = 0; h2[0] = 0;
+    size_t n1 = (password && passwordLen < 512) ? passwordLen : (password ? 512 : 0);
+    size_t n2 = (salt && saltLen < 256) ? saltLen : (salt ? 256 : 0);
+    size_t n3 = (derivedKey && derivedKeyLen < 512) ? derivedKeyLen : (derivedKey ? 512 : 0);
+    if (password && n1) hexcat(h1, (const unsigned char*)password, n1);
+    if (salt && n2) hexcat(h2, salt, n2);
     int off = snprintf(buf, sizeof buf,
         "PBKDF2 alg=%d pwlen=%zu saltlen=%zu prf=%u rounds=%u ret=%d caller=%p\n  pw=%s\n  salt=%s\n",
         (int)algorithm, passwordLen, saltLen, (unsigned)prf, rounds, r, __builtin_return_address(0), h1, h2);
-    char h3[1100];
-    hexcat(h3, derivedKey, n3);
-    snprintf(buf + off, sizeof buf - off, "  dk=%s\n", h3);
+    if (off > 0 && (size_t)off < sizeof buf) {
+        char h3[1100];
+        h3[0] = 0;
+        if (derivedKey && n3) hexcat(h3, derivedKey, n3);
+        snprintf(buf + off, sizeof buf - (size_t)off, "  dk=%s\n", h3);
+    }
     lg(buf);
     return r;
 }

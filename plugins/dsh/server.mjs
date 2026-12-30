@@ -45,15 +45,6 @@ function loadConfig() {
     if (c.account) out.account = c.account
     if (c.key) out.key = c.key
   } catch {}
-  if (!out.key) {
-    // 本机老工具链留下的密钥文件，省一次手动配置
-    for (const p of [path.join(HOME, '10x_warehome/tmp/agent/wechat-dump/account_key.json')]) {
-      try {
-        const c = JSON.parse(fs.readFileSync(p, 'utf8'))
-        if (c.account && c.key) { out.account = c.account; out.key = c.key; break }
-      } catch {}
-    }
-  }
   if (!out.account) {
     const dirs = fs.existsSync(BASE)
       ? fs.readdirSync(BASE).filter((d) => d.startsWith('wxid_') && fs.existsSync(path.join(BASE, d, 'db_storage')))
@@ -100,7 +91,11 @@ const sessionDir = () => snapshot('session', ['session/session.db', 'session/ses
 const contactDir = () => snapshot('contact', ['contact/contact.db', 'contact/contact.db-wal', 'contact/contact.db-shm'], 120000)
 
 function q(db, sql) {
-  const out = execFileSync(WXQ, [db, CONFIG.key, sql], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
+  const out = execFileSync(WXQ, [db, '@stdin', sql], {
+    encoding: 'utf8',
+    input: String(CONFIG.key || '') + '\n',
+    maxBuffer: 256 * 1024 * 1024,
+  })
   const rows = []
   for (const line of out.split('\n')) {
     if (!line) continue
@@ -118,7 +113,7 @@ function textOf(content, ctype) {
   if (content == null || content === '') return ''
   let buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8')
   if (ctype && ctype !== '0') {
-    try { buf = zlib.zstdDecompressSync(buf) } catch { return '' }
+    try { buf = zlib.zstdDecompressSync(buf, { maxOutputLength: 64 * 1024 * 1024 }) } catch { return '' }
   }
   return buf.toString('utf8')
 }
@@ -145,12 +140,13 @@ function decode(s) {
   return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')
 }
 
-let cache = { tables: null, id2user: null, names: null, namesAt: 0 }
+let cache = { tables: null, tablesAt: 0, id2user: null, id2userAt: 0, names: null, namesAt: 0 }
 
 function tables() {
-  if (!cache.tables) {
+  if (!cache.tables || Date.now() - cache.tablesAt > 60000) {
     const rows = q(path.join(msgDir(), 'message_0.db'), "select name from sqlite_master where type='table' and name like 'Msg_%'")
     cache.tables = new Set(rows.map((r) => r[0]))
+    cache.tablesAt = Date.now()
   }
   return cache.tables
 }
@@ -161,10 +157,11 @@ function tableOf(username) {
 }
 
 function id2user() {
-  if (!cache.id2user) {
+  if (!cache.id2user || Date.now() - cache.id2userAt > 60000) {
     const m = new Map()
     for (const [rowid, uname] of q(path.join(msgDir(), 'message_0.db'), 'select rowid,user_name from Name2Id')) m.set(Number(rowid), uname)
     cache.id2user = m
+    cache.id2userAt = Date.now()
   }
   return cache.id2user
 }
@@ -268,8 +265,11 @@ export function summary(username, days = 7) {
 }
 
 export async function search(keyword, { days = 90, limit = 200, chat = '' } = {}) {
-  const cut = Math.floor(Date.now() / 1000) - days * 86400
-  const lit = "'%" + String(keyword).replace(/'/g, "''") + "%'"
+  const safeDays = Math.max(1, Math.min(3650, Number.isFinite(Number(days)) ? Number(days) : 90))
+  const safeLimit = Math.max(1, Math.min(500, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 200))
+  const cut = Math.floor(Date.now() / 1000) - safeDays * 86400
+  const escLike = String(keyword).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_').replace(/'/g, "''")
+  const lit = "'%" + escLike + "%' ESCAPE '\\'"
   const list = chats().filter((c) => !chat || c.username === chat)
   const db = path.join(msgDir(), 'message_0.db')
   const i2u = id2user()
@@ -314,21 +314,33 @@ export async function search(keyword, { days = 90, limit = 200, chat = '' } = {}
     while (i < chunks.length) await run(chunks[i++])
   }))
   hits.sort((a, b) => b.ts - a.ts)
-  return hits.slice(0, limit)
+  return hits.slice(0, safeLimit)
 }
 
 /* ---------------- HTTP ---------------- */
 
+const CORS_ORIGIN = process.env.WXR_CORS_ORIGIN || ''
+const API_TOKEN = process.env.WXR_TOKEN || ''
+
 function json(res, obj, code = 200) {
   const body = Buffer.from(JSON.stringify(obj))
-  res.writeHead(code, {
+  const hdrs = {
     'content-type': 'application/json; charset=utf-8',
     'content-length': body.length,
-    'access-control-allow-origin': '*',
-    'access-control-allow-headers': 'content-type',
     'cache-control': 'no-store',
-  })
+  }
+  if (CORS_ORIGIN) {
+    hdrs['access-control-allow-origin'] = CORS_ORIGIN
+    hdrs['access-control-allow-headers'] = 'content-type, x-wxr-token'
+  }
+  res.writeHead(code, hdrs)
   res.end(body)
+}
+
+function clampInt(raw, def, min, max) {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return def
+  return Math.max(min, Math.min(max, Math.trunc(n)))
 }
 
 export function createWxServer() {
@@ -336,6 +348,10 @@ export function createWxServer() {
     if (req.method === 'OPTIONS') { json(res, {}, 204); return }
     const u = new URL(req.url, 'http://127.0.0.1')
     try {
+      if (API_TOKEN) {
+        const tok = req.headers['x-wxr-token'] || u.searchParams.get('token') || ''
+        if (tok !== API_TOKEN) return json(res, { error: 'unauthorized' }, 401)
+      }
       if (u.pathname === '/api/health') return json(res, status())
       if (!CONFIG.key) return json(res, { error: 'no key', ...status() }, 409)
       if (u.pathname === '/api/chats') return json(res, { chats: chats() })
@@ -343,9 +359,9 @@ export function createWxServer() {
         const chat = u.searchParams.get('chat')
         if (!chat) return json(res, { error: 'missing chat' }, 400)
         return json(res, { messages: messages(chat, {
-          limit: Number(u.searchParams.get('limit') || 60),
-          before_ts: Number(u.searchParams.get('before_ts') || 0),
-          after_ts: Number(u.searchParams.get('after_ts') || 0),
+          limit: clampInt(u.searchParams.get('limit'), 60, 1, 500),
+          before_ts: clampInt(u.searchParams.get('before_ts'), 0, 0, 4102444800),
+          after_ts: clampInt(u.searchParams.get('after_ts'), 0, 0, 4102444800),
         }) })
       }
       if (u.pathname === '/api/senders') {
@@ -356,14 +372,14 @@ export function createWxServer() {
       if (u.pathname === '/api/summary') {
         const chat = u.searchParams.get('chat')
         if (!chat) return json(res, { error: 'missing chat' }, 400)
-        return json(res, summary(chat, Number(u.searchParams.get('days') || 7)))
+        return json(res, summary(chat, clampInt(u.searchParams.get('days'), 7, 1, 365)))
       }
       if (u.pathname === '/api/search') {
         const keyword = u.searchParams.get('q')
         if (!keyword) return json(res, { error: 'missing q' }, 400)
         return json(res, { hits: await search(keyword, {
-          days: Number(u.searchParams.get('days') || 90),
-          limit: Number(u.searchParams.get('limit') || 200),
+          days: clampInt(u.searchParams.get('days'), 90, 1, 3650),
+          limit: clampInt(u.searchParams.get('limit'), 200, 1, 500),
           chat: u.searchParams.get('chat') || '',
         }) })
       }

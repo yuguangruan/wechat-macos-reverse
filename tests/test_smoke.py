@@ -718,7 +718,7 @@ class ProjectDecouplingCase(unittest.TestCase):
             with _u.urlopen(f"http://127.0.0.1:{p2}/", timeout=5) as r2:
                 html2 = r2.read().decode()
                 self.assertNotEqual(html1, html2)
-                self.assertEqual(r2.headers.get("Access-Control-Allow-Origin"), "*")
+                self.assertIsNone(r2.headers.get("Access-Control-Allow-Origin"))
             req = _u.Request(f"http://127.0.0.1:{p1}/api/send", method="OPTIONS")
             with _u.urlopen(req, timeout=5) as ro:
                 self.assertEqual(ro.status, 204)
@@ -989,7 +989,7 @@ class MediaCase(unittest.TestCase):
             fake_jpg = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 5 + b"\xff\xd9"
             key = "0123456789abcdef0123456789abcdef"
             dat_blob = media.encrypt_dat_v2_bytes(fake_jpg, xor_key=0xC3, aes_key=key, aes_size=512)
-            dat_path = td_p / "sample.dat"
+            dat_path = media.cache_dir() / "sample.dat"
             dat_path.write_bytes(dat_blob)
             out_path = td_p / "decoded.jpg"
 

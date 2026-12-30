@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <ftw.h>
 #include <pwd.h>
@@ -71,6 +72,20 @@ static int walk(const char *fpath,const struct stat *sb,int tf,struct FTW *fw){
     return 0;
 }
 
+static void json_esc(const char *s, char *out, size_t n) {
+    size_t i = 0;
+    for (; s && *s && i + 7 < n; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { out[i++] = '\\'; out[i++] = (char)c; }
+        else if (c == '\n') { out[i++] = '\\'; out[i++] = 'n'; }
+        else if (c == '\r') { out[i++] = '\\'; out[i++] = 'r'; }
+        else if (c == '\t') { out[i++] = '\\'; out[i++] = 't'; }
+        else if (c < 0x20) { i += (size_t)snprintf(out + i, n - i, "\\u%04x", c); }
+        else out[i++] = (char)c;
+    }
+    out[i] = '\0';
+}
+
 int main(int argc,char**argv){
     pid_t pid = argc>1 ? atoi(argv[1]) : -1;
     const char *out = argc>2 ? argv[2] : "keys.json";
@@ -86,6 +101,7 @@ int main(int argc,char**argv){
     const char *home=getenv("HOME");
     const char *su=getenv("SUDO_USER");
     if(su){ struct passwd *pw=getpwnam(su); if(pw) home=pw->pw_dir; }
+    if(!home || !home[0]){ fprintf(stderr,"HOME not set\n"); return 1; }
     snprintf(base,sizeof base,
       "%s/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files",home);
 
@@ -135,6 +151,7 @@ int main(int argc,char**argv){
                     if(carrylen){
                         wlen=carrylen+total;
                         win=malloc(wlen);
+                        if(!win){ mach_vm_deallocate(mach_task_self(),data,dc); ca+=cs; continue; }
                         memcpy(win,carry,carrylen);
                         memcpy(win+carrylen,buf,total);
                     } else { win=buf; wlen=total; }
@@ -170,7 +187,8 @@ int main(int argc,char**argv){
                     if(total>PATLEN){
                         carrylen=PATLEN-1;
                         carry=malloc(carrylen);
-                        memcpy(carry,buf+total-carrylen,carrylen);
+                        if(carry) memcpy(carry,buf+total-carrylen,carrylen);
+                        else carrylen=0;
                     }
                     mach_vm_deallocate(mach_task_self(),data,dc);
                 }
@@ -181,6 +199,7 @@ int main(int argc,char**argv){
         a+=size;
     }
 
+    mach_port_deallocate(mach_task_self(), task);
     fprintf(stderr,"scanned %llu MB across %d readable regions, candidates=%d\n",
             scanned>>20,rreg,g_nkeys);
 
@@ -188,14 +207,17 @@ int main(int argc,char**argv){
     for(int i=0;i<g_nkeys;i++) if(g_keys[i].db>=0) matched++;
     fprintf(stderr,"matched to DBs: %d/%d\n",matched,g_nkeys);
 
-    FILE *fp=fopen(out,"w");
-    if(!fp){ perror("open out"); return 3; }
+    int fd=open(out, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    FILE *fp=(fd>=0)?fdopen(fd,"w"):NULL;
+    if(!fp){ if(fd>=0) close(fd); perror("open out"); return 3; }
     fprintf(fp,"{\n");
     int first=1, w=0;
     for(int i=0;i<g_nkeys;i++){
         if(g_keys[i].db<0) continue;
+        char ename[1024];
+        json_esc(g_name[g_keys[i].db], ename, sizeof ename);
         fprintf(fp,"%s  \"%s\": {\"enc_key\": \"%s\"}",
-                first?"":",\n", g_name[g_keys[i].db], g_keys[i].key);
+                first?"":",\n", ename, g_keys[i].key);
         first=0; w++;
     }
     fprintf(fp,"\n}\n");

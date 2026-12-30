@@ -13,20 +13,50 @@
   GET  /api/suggest?chat=   给最近对方消息生成回复建议
   POST /api/send            {chat, text, dry}
 """
-import argparse, json, os, pathlib, re, sys, traceback, urllib.parse
+import argparse, hmac, json, os, pathlib, re, sys, traceback, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .. import autoreply, core, llm
 
 HERE = pathlib.Path(__file__).resolve().parent
 UI = pathlib.Path(os.environ.get("WXR_WEB_UI") or (HERE / "ui.html"))
+TOKEN = ""
+CORS_ORIGIN = ""
+MAX_BODY_BYTES = 16 * 1024 * 1024
+_READONLY_AGENT_OPS = frozenset({"ping", "status", "resolve", "tree", "log", "capture"})
+_MUTABLE_CFG_KEYS = frozenset({"autoreply", "channels", "watch", "llm"})
+_SECRET_CFG_KEYS = frozenset({"key", "api_key", "wecom_webhook", "token", "secret", "password"})
+
+
+def _redact_cfg(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if str(k).lower() in _SECRET_CFG_KEYS and v:
+                out[k] = "***"
+            else:
+                out[k] = _redact_cfg(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_cfg(x) for x in obj]
+    return obj
+
+
+def _parse_int(raw, default=None, *, min_val=None, max_val=None):
+    if raw is None or raw == "":
+        return default
+    val = int(raw)
+    if min_val is not None and val < min_val:
+        val = min_val
+    if max_val is not None and val > max_val:
+        val = max_val
+    return val
 
 
 def _summary_local(chat, days=2):
     msgs = core.messages(chat, limit=400)
     if not msgs:
         return "这个会话没有可读消息。"
-    nm = core.names()
     import collections, time
     cut = time.time() - days * 86400
     recent = [m for m in msgs if m["ts"] >= cut] or msgs
@@ -72,36 +102,6 @@ def _search(qtext, only_chat, days, limit):
     return core.search(qtext, only_chat, days, limit)
 
 
-def _search_unused(qtext, only_chat, days, limit):
-    key = core._key()
-    db = core._msgdb()
-    chats = core.chat_list()
-    i2u = core._id2user()
-    hits = []
-    for c in chats:
-        try:
-            rows = _wx.q(db, f"select local_id,create_time,real_sender_id,message_content,"
-                             f"WCDB_CT_message_content from {c['table']} "
-                             f"where create_time >= {cut} and message_content like {lit} "
-                             f"order by create_time desc limit 50", key)
-        except Exception:
-            continue
-        for lid, ts, sid, content, ctype in rows:
-            body = _wx.text_of(content, ctype) if content not in (None, "") else ""
-            _, body = _wx.split_sender(body)
-            body = core.clean(body)
-            if not body:
-                continue
-            hits.append({"chat": c["username"], "chat_name": c["name"], "id": int(lid),
-                         "ts": int(ts or 0), "wxid": i2u.get(int(sid or 0), ""), "text": body[:200]})
-            if len(hits) >= limit:
-                break
-        if len(hits) >= limit:
-            break
-    hits.sort(key=lambda h: -h["ts"])
-    return hits[:limit]
-
-
 class H(BaseHTTPRequestHandler):
     server_version = "wxassist/1.0"
 
@@ -109,11 +109,24 @@ class H(BaseHTTPRequestHandler):
         pass
 
     def end_headers(self):
-        # 允许 DSH 页面（不同端口）直接读这个本地服务
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "content-type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        # 仅在显式配置 CORS_ORIGIN 时返回 CORS 头，避免任意网页跨域读取聊天记录或发消息
+        if CORS_ORIGIN:
+            self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
+            self.send_header("Access-Control-Allow-Headers", "content-type, x-wxr-token")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         super().end_headers()
+
+    def _authed(self, qs) -> bool:
+        if not TOKEN:
+            return True
+        hdr = self.headers.get("X-WXR-Token")
+        if isinstance(hdr, str) and hmac.compare_digest(hdr, TOKEN):
+            return True
+        vals = qs.get("token") or []
+        cand = vals[0] if isinstance(vals, list) and vals else (vals if isinstance(vals, str) else "")
+        if isinstance(cand, str) and hmac.compare_digest(cand, TOKEN):
+            return True
+        return False
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -143,17 +156,29 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path in ("/", "/index.html"):
                 return self._html(UI.read_text())
+            if u.path.startswith("/api/") and not self._authed(q):
+                return self._json({"error": "unauthorized"}, 401)
             if u.path == "/api/agent":
                 from .. import agent as A
                 op = g("op", "status")
+                if op not in _READONLY_AGENT_OPS:
+                    return self._json({"ok": False, "op": op, "error": "op not allowed via GET"}, 403)
                 try:
                     return self._json({"ok": True, "op": op, "data": A.call(op, 20.0)})
                 except A.AgentError as e:
                     return self._json({"ok": False, "op": op, "code": e.code, "error": str(e)})
             if u.path == "/api/status":
                 ax = core.ax_status()
+                try:
+                    acct = core.account()
+                    me_id = core.me()
+                    configured = True
+                except SystemExit:
+                    acct = core.ACCOUNT
+                    me_id = ""
+                    configured = False
                 return self._json({
-                    "account": core.ACCOUNT, "me": core.me(),
+                    "account": acct, "me": me_id, "configured": configured,
                     "trusted": ax["trusted"], "wechat_pid": ax["wechat_pid"],
                     "model": llm.status(),
                 })
@@ -163,15 +188,22 @@ class H(BaseHTTPRequestHandler):
                 chat = g("chat") or ""
                 if not chat:
                     return self._json({"error": "missing chat"}, 400)
-                after = g("after")
-                msgs = core.messages(chat, limit=int(g("limit", "60")),
-                                     after_ts=int(after) if after else None)
+                try:
+                    after = _parse_int(g("after"))
+                    lim = _parse_int(g("limit", "60"), 60, min_val=1, max_val=2000)
+                except ValueError:
+                    return self._json({"error": "invalid integer parameter"}, 400)
+                msgs = core.messages(chat, limit=lim, after_ts=after)
                 return self._json({"messages": msgs})
             if u.path == "/api/senders":
                 chat = g("chat") or ""
                 if not chat:
                     return self._json({"error": "missing chat"}, 400)
-                msgs = core.messages(chat, limit=int(g("limit", "20000")))
+                try:
+                    lim = _parse_int(g("limit", "20000"), 20000, min_val=1, max_val=50000)
+                except ValueError:
+                    return self._json({"error": "invalid integer parameter"}, 400)
+                msgs = core.messages(chat, limit=lim)
                 import collections
                 c = collections.Counter(m["sender"] for m in msgs if m["sender"])
                 disp = {}
@@ -184,14 +216,20 @@ class H(BaseHTTPRequestHandler):
                 if not qtext:
                     return self._json({"error": "missing q"}, 400)
                 only = g("chat") or ""
-                days = int(g("days", "90"))
-                lim = int(g("limit", "200"))
+                try:
+                    days = _parse_int(g("days", "90"), 90, min_val=1, max_val=3650)
+                    lim = _parse_int(g("limit", "200"), 200, min_val=1, max_val=1000)
+                except ValueError:
+                    return self._json({"error": "invalid integer parameter"}, 400)
                 return self._json({"hits": _search(qtext, only, days, lim)})
             if u.path == "/api/summary":
                 chat = g("chat") or ""
                 if not chat:
                     return self._json({"error": "missing chat"}, 400)
-                days = int(g("days", "2"))
+                try:
+                    days = _parse_int(g("days", "2"), 2, min_val=1, max_val=365)
+                except ValueError:
+                    return self._json({"error": "invalid integer parameter"}, 400)
                 if g("ai", "0") == "1":
                     t = _summary_ai(chat, days)
                     if t:
@@ -210,47 +248,85 @@ class H(BaseHTTPRequestHandler):
                 sugg = llm.suggest(convo)
                 return self._json({"suggestions": sugg, "model": llm.status()})
             return self._json({"error": "not found"}, 404)
+        except SystemExit as e:
+            return self._json({"error": str(e)}, 409)
         except Exception:
             traceback.print_exc()
             return self._json({"error": "internal"}, 500)
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
+        q = urllib.parse.parse_qs(u.query)
+        if not self._authed(q):
+            return self._json({"error": "unauthorized"}, 401)
+        raw_cl = self.headers.get("Content-Length") or "0"
+        try:
+            n = int(raw_cl)
+        except ValueError:
+            return self._json({"error": "invalid content-length"}, 400)
+        if n < 0:
+            return self._json({"error": "invalid content-length"}, 400)
+        if n > MAX_BODY_BYTES:
+            return self._json({"error": "payload too large"}, 413)
         try:
             data = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._json({"error": "bad json"}, 400)
-        if u.path == "/api/send":
-            chat = data.get("chat") or ""
-            text = (data.get("text") or "").strip()
-            if not chat or not text:
-                return self._json({"error": "missing chat/text"}, 400)
-            return self._json(core.send(chat, text, dry=bool(data.get("dry"))))
-        if u.path == "/api/autoreply":
-            return self._json({"ok": True, **autoreply.set_state(
-                enabled=data.get("enabled"), dry_run=data.get("dry_run"),
-                chat=data.get("chat"), on=data.get("on"))})
-        if u.path == "/api/config":
-            c = core.cfg()
-            c.update(data or {})
-            core.save_cfg(c)
-            return self._json({"ok": True, "config": c})
-        return self._json({"error": "not found"}, 404)
+        if not isinstance(data, dict):
+            return self._json({"error": "json object required"}, 400)
+        try:
+            if u.path == "/api/send":
+                chat = data.get("chat") or ""
+                text = (data.get("text") or "").strip()
+                if not chat or not text:
+                    return self._json({"error": "missing chat/text"}, 400)
+                return self._json(core.send(chat, text, dry=bool(data.get("dry"))))
+            if u.path == "/api/autoreply":
+                return self._json({"ok": True, **autoreply.set_state(
+                    enabled=data.get("enabled"), dry_run=data.get("dry_run"),
+                    chat=data.get("chat"), on=data.get("on"))})
+            if u.path == "/api/config":
+                c = core.cfg()
+                filtered = {k: v for k, v in data.items() if k in _MUTABLE_CFG_KEYS}
+                ignored = [k for k in data.keys() if k not in _MUTABLE_CFG_KEYS]
+                if not filtered and ignored:
+                    return self._json({"ok": False, "error": f"disallowed config keys: {', '.join(ignored)}"}, 400)
+                c.update(filtered)
+                core.save_cfg(c)
+                return self._json({"ok": True, "config": _redact_cfg(c)})
+            return self._json({"error": "not found"}, 404)
+        except SystemExit as e:
+            return self._json({"error": str(e)}, 409)
+        except Exception:
+            traceback.print_exc()
+            return self._json({"error": "internal"}, 500)
 
 
 def main():
-    global UI
+    global UI, TOKEN, CORS_ORIGIN
     ap = argparse.ArgumentParser(description="微信智能助手 Web 服务（默认 127.0.0.1:8777）")
     ap.add_argument("--port", type=int, default=int(os.environ.get("WXR_WEB_PORT") or 8777))
     ap.add_argument("--host", default=os.environ.get("WXR_WEB_HOST") or "127.0.0.1")
+    ap.add_argument("--token", default="", help="访问令牌（X-WXR-Token / ?token=；默认空）")
+    ap.add_argument("--cors", nargs="?", const="*", default="",
+                    help="启用 CORS 白名单来源（默认关闭，不返回 *）")
     ap.add_argument("--ui", default="", help="覆盖前端 HTML 路径（也可用 WXR_WEB_UI）")
     a = ap.parse_args()
+    TOKEN = a.token or os.environ.get("WXR_WEB_TOKEN") or os.environ.get("WXR_TOKEN") or ""
+    cors_val = a.cors or os.environ.get("WXR_WEB_CORS") or os.environ.get("WXR_CORS_ORIGIN") or ""
+    if not cors_val and os.environ.get("WXR_CORS", "") in ("1", "true", "yes"):
+        cors_val = "*"
+    CORS_ORIGIN = cors_val
     if a.ui:
         UI = pathlib.Path(a.ui)
     autoreply.start()
     srv = ThreadingHTTPServer((a.host, a.port), H)
+    srv.daemon_threads = True
     print(f"wxr web（历史助手）→ http://{a.host}:{a.port}  (UI: {UI})", flush=True)
+    if TOKEN:
+        print("已启用 token（X-WXR-Token / ?token=）", flush=True)
+    if CORS_ORIGIN:
+        print(f"已启用 CORS → {CORS_ORIGIN}", flush=True)
     srv.serve_forever()
 
 

@@ -13,11 +13,15 @@ int main(int argc,char**argv){
     if(!strncmp(needle,"hex:",4)){
         const char*hx=needle+4;
         for(size_t i=0;hx[i]&&hx[i+1]&&nl<512;i+=2){
-            unsigned v; sscanf(hx+i,"%2x",&v); nb[nl++]=(unsigned char)v;
+            unsigned v=0;
+            if(sscanf(hx+i,"%2x",&v)!=1){fprintf(stderr,"bad hex needle\n");return 1;}
+            nb[nl++]=(unsigned char)v;
         }
         needle=(const char*)nb;
     } else nl=strlen(needle);
-    int maxhits=argc>3?atoi(argv[3]):20; int ctx=argc>4?atoi(argv[4]):48;
+    if(nl==0){fprintf(stderr,"empty needle\n");return 1;}
+    int maxhits=argc>3?atoi(argv[3]):20; if(maxhits<1)maxhits=1;
+    int ctx=argc>4?atoi(argv[4]):48; if(ctx<0)ctx=0; if(ctx>1024)ctx=1024;
     mach_port_t task; kern_return_t kr=task_for_pid(mach_task_self(),pid,&task);
     if(kr!=KERN_SUCCESS){fprintf(stderr,"task_for_pid kr=%d\n",kr);return 2;}
     mach_vm_address_t a=0; int hits=0; unsigned long long scanned=0;
@@ -56,6 +60,7 @@ int main(int argc,char**argv){
         }
         a+=size;
     }
+    mach_port_deallocate(mach_task_self(), task);
     fprintf(stderr,"\nscanned %llu MB, hits=%d\n",scanned>>20,hits);
     return hits?0:3;
 }

@@ -151,8 +151,14 @@ def load() -> dict:
 def save(cfg: dict) -> pathlib.Path:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=1))
-    path.chmod(0o600)
+    data = json.dumps(cfg, ensure_ascii=False, indent=1).encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except Exception:
+        raise
+    os.chmod(path, 0o600)
     _CACHE["cfg"], _CACHE["path"] = cfg, path
     return path
 

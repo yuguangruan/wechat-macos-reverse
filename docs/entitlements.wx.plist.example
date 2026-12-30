@@ -3,9 +3,11 @@
 <plist version="1.0">
 <!--
   用法：
-    codesign -d --entitlements :- /Applications/WeChat.app > /tmp/wx.ent.plist
-    把里面的键全部抄进来，再追加最后两个，然后：
-    codesign -f -s - --entitlements entitlements.wx.plist WeChatHook.app/Contents/MacOS/WeChat
+    codesign -d entitlements :- /Applications/WeChat.app > /tmp/wx.ent.plist
+    （实际执行时在 entitlements 前加双短横线）
+    把里面的键全部抄进来，再追加最后两个，然后重签：
+    codesign -f -s - -entitlements entitlements.wx.plist WeChatHook.app/Contents/MacOS/WeChat
+    （实际执行时在 entitlements 前加双短横线）
 -->
 <dict>
   <key>com.apple.security.app-sandbox</key><true/>

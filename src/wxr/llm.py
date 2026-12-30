@@ -13,12 +13,13 @@ import pathlib
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import config as _cfg
 
 HERE = _cfg.ROOT
-CFG = _cfg.state_path("config.json")
+CFG = _cfg.config_path()
 SKILL = _cfg.skill_path()
 OPENCLAW = pathlib.Path.home() / ".openclaw" / "openclaw.json"
 CREDS = pathlib.Path.home() / ".dsh-fresh" / ".credentials.yaml"
@@ -46,11 +47,10 @@ def _creds():
 
 def _conf():
     c = {}
-    if CFG.exists():
-        try:
-            c = json.load(open(CFG)).get("llm") or {}
-        except Exception:
-            c = {}
+    try:
+        c = _cfg.load().get("llm") or {}
+    except (Exception, SystemExit):
+        c = {}
     if c.get("base_url"):
         key = c.get("api_key") or ""
         if not key and c.get("api_key_env"):
@@ -63,7 +63,8 @@ def _conf():
     if key:
         return {**DEFAULT_DEEPSEEK, "api_key": key}
     try:
-        oc = json.load(open(OPENCLAW))
+        with open(OPENCLAW, encoding="utf-8") as f:
+            oc = json.load(f)
         provs = (oc.get("models") or {}).get("providers") or {}
         for name, p in provs.items():
             if not p.get("baseUrl") or not p.get("apiKey"):
@@ -89,6 +90,9 @@ def status():
 
 
 def _post(url, payload, headers, timeout=60):
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"invalid llm url scheme: {parsed.scheme!r}")
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -104,6 +108,7 @@ def chat(prompt, system="", temperature=0.4, max_tokens=700, retries=1, fast=Fal
     last_err = ""
     for _ in range(retries + 1):
         try:
+            fin = None
             if c["api"] == "anthropic":
                 url = c["base_url"] + "/v1/messages"
                 payload = {"model": c["model"], "max_tokens": max_tokens,
@@ -116,6 +121,7 @@ def chat(prompt, system="", temperature=0.4, max_tokens=700, retries=1, fast=Fal
                                          "Content-Type": "application/json"})
                 text = "".join(b.get("text", "") for b in d.get("content", [])
                                if b.get("type") == "text")
+                fin = d.get("stop_reason")
             else:
                 url = c["base_url"] + "/chat/completions"
                 msgs = ([{"role": "system", "content": system}] if system else []) + \
@@ -129,16 +135,11 @@ def chat(prompt, system="", temperature=0.4, max_tokens=700, retries=1, fast=Fal
                 text = msg.get("content") or ""
                 fin = ch.get("finish_reason")
             text = (text or "").strip()
-            if fin == "length" and max_tokens < 6000:
+            if fin in ("length", "max_tokens") and max_tokens < 6000:
                 max_tokens *= 2
-                last_err = "truncated (finish=length), retry bigger"
+                last_err = f"truncated (finish={fin}), retry bigger"
                 continue
             if not text:
-                # 推理模型把预算全花在 reasoning 上时会返回空 content
-                if fin == "length" and max_tokens < 4000:
-                    max_tokens *= 2
-                    last_err = "empty content (finish=length), retry bigger"
-                    continue
                 last_err = f"empty content (finish={fin})"
                 raise RuntimeError(last_err)
             _last.update(ok=True, err="", ts=time.time())
@@ -150,6 +151,11 @@ def chat(prompt, system="", temperature=0.4, max_tokens=700, retries=1, fast=Fal
                     last_err += " " + e.read().decode()[:200]
                 except Exception:
                     pass
+                finally:
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
             time.sleep(0.6)
     _last.update(ok=False, err=last_err[:300], ts=time.time())
     raise RuntimeError(last_err[:300])

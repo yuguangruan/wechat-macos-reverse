@@ -40,9 +40,12 @@ def parse_date(s, end_of_day=False):
         return int(dt.datetime.combine(d, dt.time(0 if not end_of_day else 23, 59, 59)).timestamp())
     if re.fullmatch(r"\d{1,2}-\d{1,2}", s):
         m, d = map(int, s.split("-"))
-        return int(dt.datetime(today.year, m, d, 0 if not end_of_day else 23,
-                               0 if not end_of_day else 59,
-                               0 if not end_of_day else 59).timestamp())
+        try:
+            return int(dt.datetime(today.year, m, d, 0 if not end_of_day else 23,
+                                   0 if not end_of_day else 59,
+                                   0 if not end_of_day else 59).timestamp())
+        except ValueError:
+            raise SystemExit(f"无效日期: {s}")
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M"):
         try:
             d = dt.datetime.strptime(s, fmt)
@@ -104,9 +107,9 @@ def resolve(who):
 
 # ---------- 按发送者 ----------
 
-def _decode(rows, key):
+def _decode(rows, key, db_path=None):
     from . import wx as _wx
-    i2u = core._id2user()
+    i2u = core._id2user(db_path)
     nm = core.names()
     me_ = core.me()
     out = []
@@ -128,41 +131,54 @@ def sender_candidates(chat, name):
     from . import wx as _wx
     key = core._key()
     t = chat["table"]
-    rows = _wx.q(core._msgdb(), f"select distinct real_sender_id from {t}", key)
-    ids = [int(r[0] or 0) for r in rows]
-    i2u = core._id2user(); nm = core.names()
+    shards = core._shards_of(t) or [core._msgdb(t)]
+    nm = core.names()
+    seen = set()
     hits = []
-    for rid in ids:
-        if rid <= 0:
-            continue
-        u = i2u.get(rid, "")
-        disp = nm.get(u) or u
-        if name in (disp or "") or name in (u or ""):
-            hits.append((u, rid, disp))
+    for db in shards:
+        rows = _wx.q(db, f"select distinct real_sender_id from {t}", key)
+        ids = [int(r[0] or 0) for r in rows]
+        i2u = core._id2user(db)
+        for rid in ids:
+            if rid <= 0:
+                continue
+            u = i2u.get(rid, "")
+            disp = nm.get(u) or u
+            if (name in (disp or "") or name in (u or "")) and (u, rid) not in seen:
+                seen.add((u, rid))
+                hits.append((u, rid, disp))
     return hits
 
 
 def fetch_by(chat, sender_ids, start=None, end=None, cap=20000):
     from . import wx as _wx
+    if not sender_ids:
+        return []
     key = core._key()
     t = chat["table"]
-    cond = " or ".join(f"real_sender_id={i}" for i in sender_ids)
+    db = core._msgdb(t)
+    cond = " or ".join(f"real_sender_id={int(i)}" for i in sender_ids)
     where = [f"({cond})"]
     if start:
         where.append(f"create_time >= {int(start)}")
     if end:
         where.append(f"create_time <= {int(end)}")
-    rows = _wx.q(core._msgdb(),
+    rows = _wx.q(db,
                  f"select local_id,local_type,create_time,real_sender_id,message_content,"
                  f"WCDB_CT_message_content from {t} where {' and '.join(where)} "
                  f"order by create_time limit {int(cap)}", key)
-    return _decode(rows, key)
+    return _decode(rows, key, db_path=db)
 
 
 # ---------- 取数 ----------
 
 def fetch(chat, start, end, limit=MAX_LIMIT):
-    rows = core.messages(chat["username"], limit=limit)
+    rows = core.messages(
+        chat["username"],
+        limit=limit,
+        after_ts=max(0, int(start) - 1) if start else None,
+        before_ts=int(end) + 1 if end else None,
+    )
     return [m for m in rows if start <= m["ts"] <= end]
 
 

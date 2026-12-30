@@ -24,10 +24,13 @@ def pairs(limit=4000):
     """取「对方一句 → 我一句」的真实轮次。"""
     con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
-    rows = con.execute(
-        "select chat, ts, direction, type, text from messages "
-        "where direction in ('in','out') order by chat, ts"
-    ).fetchall()
+    try:
+        rows = con.execute(
+            "select chat, ts, direction, type, text from messages "
+            "where direction in ('in','out') order by chat, ts"
+        ).fetchall()
+    finally:
+        con.close()
     got = []
     prev = None
     for r in rows:
@@ -41,7 +44,6 @@ def pairs(limit=4000):
         prev = r
         if len(got) >= limit:
             break
-    con.close()
     return got
 
 

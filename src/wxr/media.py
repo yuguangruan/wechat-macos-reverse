@@ -355,12 +355,18 @@ def _find_arm64_slice_and_sections(raw: bytes) -> tuple[int, tuple[int, int, int
     text_sec = None
     cstr_sec = None
     for _ in range(ncmds):
+        if pos + 8 > len(buf):
+            break
         cmd, cmdsz = struct.unpack_from("<II", buf, pos)
+        if cmdsz == 0 or pos + cmdsz > len(buf):
+            break
         if cmd == 0x19:
             seg = bytes(buf[pos + 8 : pos + 24]).split(b"\x00", 1)[0].decode("ascii", "ignore")
             nsects = struct.unpack_from("<I", buf, pos + 64)[0]
             sp = pos + 72
             for _ in range(nsects):
+                if sp + 80 > pos + cmdsz:
+                    break
                 sn = bytes(buf[sp : sp + 16]).split(b"\x00", 1)[0].decode("ascii", "ignore")
                 sva, ssz, sfoff = struct.unpack_from("<QQI", buf, sp + 32)
                 if seg == "__TEXT" and sn == "__text":
@@ -527,6 +533,7 @@ def voice_silk_to_pcm(data: bytes, *, sample_rate: int = 24000) -> tuple[bytes, 
             break
         pkt = data[pos : pos + nbytes]
         pos += nbytes
+        sub_frames = 0
         while True:
             rc = fns["decode"](state, ctypes.byref(ctrl), 0, pkt, nbytes, out_buf, ctypes.byref(n_out))
             if rc != 0:
@@ -534,7 +541,8 @@ def voice_silk_to_pcm(data: bytes, *, sample_rate: int = 24000) -> tuple[bytes, 
             if n_out.value > 0:
                 chunks.append(ctypes.string_at(out_buf, int(n_out.value) * 2))
             frames += 1
-            if ctrl.moreInternalDecoderFrames == 0:
+            sub_frames += 1
+            if ctrl.moreInternalDecoderFrames == 0 or sub_frames >= 16 or frames >= 100000:
                 break
 
     pcm = b"".join(chunks)
@@ -938,7 +946,10 @@ def save_cached_dat_keys(keys: dict[str, Any], account: str | None = None) -> pa
         accs = cur.setdefault("accounts", {})
         if isinstance(accs, dict):
             accs[account] = clean
-    p.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    data = (json.dumps(cur, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
     try:
         os.chmod(p, 0o600)
     except OSError:
@@ -1146,7 +1157,7 @@ def lookup_media_by_md5(md5: str, *, kind: str | None = None, account: str | Non
     with tempfile.TemporaryDirectory() as td:
         snap = _wx.snapshot([hdb_src, hdb_src.with_name(hdb_src.name + "-wal"), hdb_src.with_name(hdb_src.name + "-shm")], td)
         sdb = snap / hdb_src.name
-        dir_map = {int(r[0]): r[1] for r in _wx.q(sdb, "SELECT rowid, username FROM dir2id", key)}
+        dir_map = {int(r[0]): _wx._as_str(r[1]) for r in _wx.q(sdb, "SELECT rowid, username FROM dir2id", key)}
         sql_m = m.replace("'", "''")
         for kname, tbl in tables:
             rows = _wx.q(
@@ -1157,6 +1168,9 @@ def lookup_media_by_md5(md5: str, *, kind: str | None = None, account: str | Non
             if not rows:
                 continue
             r_md5, r_type, fn, fsz, mtime, d1, d2 = rows[0]
+            fn = pathlib.Path(_wx._as_str(fn)).name
+            if not fn or fn in (".", ".."):
+                continue
             s1 = dir_map.get(int(d1), "") if str(d1).isdigit() else ""
             s2 = dir_map.get(int(d2), "") if str(d2).isdigit() else ""
             cands: list[pathlib.Path] = []
@@ -1235,6 +1249,8 @@ def decode_voice_by_id(
             if not rows:
                 continue
             cn_id, ctime, lid, sid, vhex = rows[0]
+            if not vhex:
+                continue
             raw = bytes.fromhex(vhex)
             wav, meta = voice_to_wav(raw)
             meta.update({

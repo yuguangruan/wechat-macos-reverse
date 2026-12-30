@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Generate static HTML transcripts from export/wechat.db."""
-import sqlite3, html, re, json, pathlib, datetime, hashlib
+import contextlib, sqlite3, html, re, json, pathlib, datetime, hashlib
 
 from .. import config as _cfg
 
 OUT = _cfg.export_dir(); CH = OUT/"chats"; CH.mkdir(exist_ok=True)
-db = sqlite3.connect(OUT/"wechat.db"); db.row_factory = sqlite3.Row
-
 CSS = """
 :root{--bg:#f6f7f9;--card:#fff;--line:#e6e8eb;--txt:#1d2129;--mut:#86909c;--in:#fff;--out:#d5f5c8;--me:#07c160}
 *{box-sizing:border-box}
@@ -31,7 +29,7 @@ a{color:#165dff;word-break:break-all}
 input.q{flex:1;max-width:280px;border:1px solid var(--line);border-radius:6px;padding:6px 10px;font-size:13px}
 """
 
-def esc(s): return html.escape(s or "", quote=False)
+def esc(s): return html.escape(s or "", quote=True)
 def link(s):
     return re.sub(r"(https?://[^\s<>\"]+)", lambda m: f'<a href="{esc(m.group(1))}" target="_blank">{esc(m.group(1))}</a>', esc(s))
 
@@ -40,30 +38,32 @@ def slug(u, name):
     safe = re.sub(r"[^\w\u4e00-\u9fff·\-]+", "_", name)[:40].strip("_") or "chat"
     return f"{safe}-{h}"
 
-chats = list(db.execute("select * from chats order by last_ts desc"))
-index, made = [], 0
-for c in chats:
-    rows = list(db.execute("select local_id,ts,sender_name,direction,type,text from messages where chat=? order by ts", (c["username"],)))
-    if not rows: continue
-    fn = slug(c["username"], c["name"]) + ".html"
-    parts, day = [], None
-    for r in rows:
-        d = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d")
-        if d != day:
-            day = d; parts.append(f'<div class="day">{d}</div>')
-        t = datetime.datetime.fromtimestamp(r["ts"]).strftime("%H:%M")
-        if r["type"] == "系统":
-            parts.append(f'<div class="sys">{esc(re.sub(r"<[^>]+>","",r["text"]))}</div>'); continue
-        cls = "m out" if r["direction"] == "out" else "m"
-        initial = esc((r["sender_name"] or "?")[0])
-        body = link(r["text"])
-        if r["type"] not in ("文本",):
-            body = f'<span class="tag">{esc(r["type"])}</span>{body}'
-        sn = "" if r["direction"] == "out" else f'<div class="sn">{esc(r["sender_name"])}</div>'
-        parts.append(f'<div class="{cls}" id="m{r["local_id"]}" data-t="{esc(t)}"><div class="av">{initial}</div>'
-                     f'<div class="body">{sn}<div class="b" title="{esc(t)}">{body}</div></div></div>')
-    title = esc(c["name"])
-    page = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
+with contextlib.closing(sqlite3.connect(OUT/"wechat.db")) as db:
+    db.row_factory = sqlite3.Row
+    chats = list(db.execute("select * from chats order by last_ts desc"))
+    index, made = [], 0
+    for c in chats:
+        rows = list(db.execute("select local_id,ts,sender_name,direction,type,text from messages where chat=? order by ts", (c["username"],)))
+        if not rows: continue
+        fn = slug(c["username"], c["name"]) + ".html"
+        parts, day = [], None
+        for r in rows:
+            d = datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d")
+            if d != day:
+                day = d; parts.append(f'<div class="day">{d}</div>')
+            t = datetime.datetime.fromtimestamp(r["ts"]).strftime("%H:%M")
+            if r["type"] == "系统":
+                parts.append(f'<div class="sys">{esc(re.sub(r"<[^>]+>","",r["text"]))}</div>'); continue
+            cls = "m out" if r["direction"] == "out" else "m"
+            initial = esc((r["sender_name"] or "?")[0])
+            body = link(r["text"])
+            if r["type"] not in ("文本",):
+                body = f'<span class="tag">{esc(r["type"])}</span>{body}'
+            sn = "" if r["direction"] == "out" else f'<div class="sn">{esc(r["sender_name"])}</div>'
+            parts.append(f'<div class="{cls}" id="m{r["local_id"]}" data-t="{esc(t)}"><div class="av">{initial}</div>'
+                         f'<div class="body">{sn}<div class="b" title="{esc(t)}">{body}</div></div></div>')
+        title = esc(c["name"])
+        page = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title><style>{CSS}</style>
 <header><a href="../index.html" style="text-decoration:none;color:var(--mut)">← 返回</a>
@@ -74,15 +74,15 @@ for c in chats:
 function f(q){{document.querySelectorAll('#w .m,.day').forEach(function(e){{
   e.style.display = (!q || (e.innerText||'').toLowerCase().includes(q.toLowerCase())) ? '' : 'none';}});}}
 </script></html>"""
-    (CH/fn).write_text(page, encoding="utf8")
-    index.append((c, fn, len(rows)))
-    made += 1
+        (CH/fn).write_text(page, encoding="utf8")
+        index.append((c, fn, len(rows)))
+        made += 1
 
 cards = []
 for c, fn, n in index:
     icon = {"group":"👥","official":"📣","person":"👤"}.get(c["kind"], "👤")
     last = datetime.datetime.fromtimestamp(c["last_ts"]).strftime("%m-%d %H:%M") if c["last_ts"] else ""
-    cards.append(f"""<a class="c" href="chats/{fn}" data-n="{(c['name'] or '').lower()}">
+    cards.append(f"""<a class="c" href="chats/{fn}" data-n="{esc((c['name'] or '').lower())}">
 <div class="i">{icon}</div><div class="x"><div class="n">{esc(c['name'])}</div>
 <div class="s">{esc((c['summary'] or '')[:60])}</div></div>
 <div class="r"><div class="t">{last}</div><div class="cnt">{n} 条</div></div></a>""")
@@ -103,5 +103,6 @@ idxc = f"""<!doctype html><html lang="zh"><meta charset="utf-8">
 <script>function s(q){{document.querySelectorAll('#l .c').forEach(function(e){{
 e.style.display=(!q||e.dataset.n.includes(q.toLowerCase()))?'':'none';}});}}</script></html>"""
 (OUT/"index.html").write_text(idxc, encoding="utf8")
-json.dump({c["username"]: fn for c, fn, _ in index}, open(OUT/"chats.json","w"), ensure_ascii=False)
+with open(OUT/"chats.json", "w", encoding="utf-8") as f:
+    json.dump({c["username"]: fn for c, fn, _ in index}, f, ensure_ascii=False)
 print("chats rendered:", made, "total msgs:", sum(n for _,_,n in index))

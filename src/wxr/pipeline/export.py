@@ -9,6 +9,7 @@ HERE = _cfg.ROOT
 WXDEC = _cfg.tool("wxdec")
 
 def main():
+    os.umask(0o077)
     acct = {"account": _cfg.account(), "key": _cfg.key()}
     src = BASE/acct["account"]/"db_storage"
     work = _cfg.work_dir()/acct["account"]; out = _cfg.out_dir()/acct["account"]
@@ -23,7 +24,8 @@ def main():
         for suf in ("-wal", "-shm"):
             if db.with_name(db.name+suf).exists(): shutil.copy2(db.with_name(db.name+suf), w.with_name(w.name+suf))
         if o.exists(): o.unlink()
-        r = subprocess.run([str(WXDEC), str(w), acct["key"], str(o)], capture_output=True, text=True)
+        r = subprocess.run([str(WXDEC), str(w), "@stdin", str(o)],
+                           input=f"{acct['key']}\n", capture_output=True, text=True)
         if r.returncode != 0:
             fail += 1; print(f"FAIL {rel}: {r.stdout.strip()} {r.stderr.strip()}")
         else:

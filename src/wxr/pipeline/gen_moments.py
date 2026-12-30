@@ -1,33 +1,34 @@
 #!/usr/bin/env python3
-import sqlite3, re, json, html, datetime, pathlib
+import contextlib, datetime, html, json, pathlib, re, sqlite3
 
 from .. import config as _cfg
 
 OUT = _cfg.export_dir()
 SRC = _cfg.out_dir()/_cfg.account()
-od=sqlite3.connect(OUT/"wechat.db")
-names=dict(od.execute("select username,display from contacts"))
-cx=sqlite3.connect(SRC/"sns/sns.db"); cx.text_factory=bytes
-rows=[(r[0], r[1], r[2] if r[2] else (r[3] or b"")) for r in cx.execute("select tid,user_name,content,pack_info_buf from SnsTimeLine")]
-rows=[(t,u,(c.decode("utf8","replace") if isinstance(c,(bytes,bytearray)) else (c or ""))) for t,u,c in rows]
-items=[]
-for r in rows:
-    xml=r[2]
-    if not xml or "<TimelineObject" not in xml: continue
-    def g(tag):
-        m=re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", xml, re.S)
-        return (m.group(1).strip() if m else "")
-    try: t=int(g("createTime"))
-    except Exception: t=0
-    u=g("username"); desc=g("contentDesc")
-    nimg=len(re.findall(r"<media>", xml))
-    loc=g("poiName")
-    items.append(dict(ts=t, user=u, name=names.get(u,u), text=desc, images=nimg, loc=loc))
-items.sort(key=lambda x:-x["ts"])
-od.execute("drop table if exists moments")
-od.execute("create table moments(ts int, user text, name text, text text, images int, loc text)")
-od.executemany("insert into moments values(:ts,:user,:name,:text,:images,:loc)", items)
-od.commit()
+with contextlib.closing(sqlite3.connect(OUT/"wechat.db")) as od:
+    names=dict(od.execute("select username,display from contacts"))
+    with contextlib.closing(sqlite3.connect(SRC/"sns/sns.db")) as cx:
+        cx.text_factory=bytes
+        rows=[(r[0], r[1], r[2] if r[2] else (r[3] or b"")) for r in cx.execute("select tid,user_name,content,pack_info_buf from SnsTimeLine")]
+    rows=[(t,u,(c.decode("utf8","replace") if isinstance(c,(bytes,bytearray)) else (c or ""))) for t,u,c in rows]
+    items=[]
+    for r in rows:
+        xml=r[2]
+        if not xml or "<TimelineObject" not in xml: continue
+        def g(tag):
+            m=re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", xml, re.S)
+            return (m.group(1).strip() if m else "")
+        try: t=int(g("createTime"))
+        except Exception: t=0
+        u=g("username"); desc=g("contentDesc")
+        nimg=len(re.findall(r"<media>", xml))
+        loc=g("poiName")
+        items.append(dict(ts=t, user=u, name=names.get(u,u), text=desc, images=nimg, loc=loc))
+    items.sort(key=lambda x:-x["ts"])
+    od.execute("drop table if exists moments")
+    od.execute("create table moments(ts int, user text, name text, text text, images int, loc text)")
+    od.executemany("insert into moments values(:ts,:user,:name,:text,:images,:loc)", items)
+    od.commit()
 def esc(s): return html.escape(s or "")
 cards="".join(f'''<div class="m"><div class="h"><b>{esc(i["name"])}</b>
 <span>{datetime.datetime.fromtimestamp(i["ts"]).strftime("%Y-%m-%d %H:%M")}</span></div>

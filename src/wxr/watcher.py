@@ -5,7 +5,7 @@
     python3 watch_new.py --once      # 跑一次
     python3 watch_new.py             # 常驻
 """
-import argparse, datetime, hashlib, json, pathlib, re, sys, time
+import argparse, datetime, hashlib, json, os, pathlib, re, sys, time
 
 from . import config as _cfg
 from . import notify, wx
@@ -16,12 +16,18 @@ TYPES = {1: "文本", 3: "图片", 34: "语音", 43: "视频", 47: "表情", 48:
 
 
 def load_state():
-    return json.load(open(STATE)) if STATE.exists() else {"chats": {}}
+    if not STATE.exists():
+        return {"chats": {}}
+    with open(STATE, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def save_state(s):
     tmp = STATE.with_suffix(".tmp")
-    json.dump(s, open(tmp, "w"), ensure_ascii=False, indent=1)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(STATE)
 
 
@@ -39,15 +45,17 @@ def collect(cfg, state):
     mdir, sdir, cdir = base/"message", base/"session", base/"contact"
     snap = wx.snapshot([mdir/"message_0.db", mdir/"message_0.db-wal", mdir/"message_0.db-shm",
                         sdir/"session.db", sdir/"session.db-wal", sdir/"session.db-shm",
-                        cdir/"contact.db"], dest="/tmp/wxsnap_watch")
+                        cdir/"contact.db"], dest=f"/tmp/wxsnap_{os.getpid()}")
     db = snap/"message_0.db"
-    tables = [r[0] for r in wx.q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'", key)]
-    uname = {u: (r or n or u) for u, r, n in wx.q(snap/"contact.db", "select username, remark, nick_name from contact", key)} \
-        if (snap/"contact.db").exists() else {}
-    sess = [r[0] for r in wx.q(snap/"session.db", "select username from SessionTable", key)] \
+    tables = [wx._as_str(r[0]) for r in wx.q(db, "select name from sqlite_master where type='table' and name like 'Msg_%'", key)]
+    uname = {
+        wx._as_str(u): (wx._as_str(r) or wx._as_str(n) or wx._as_str(u))
+        for u, r, n in wx.q(snap/"contact.db", "select username, remark, nick_name from contact", key)
+    } if (snap/"contact.db").exists() else {}
+    sess = [wx._as_str(r[0]) for r in wx.q(snap/"session.db", "select username from SessionTable", key)] \
         if (snap/"session.db").exists() else []
-    h2u = {hashlib.md5(u.encode()).hexdigest(): u for u in sess}
-    idmap = {int(r[0]): r[1] for r in wx.q(db, "select rowid, user_name from Name2Id", key)}
+    h2u = {hashlib.md5(u.encode()).hexdigest(): u for u in sess if u}
+    idmap = {int(r[0]): wx._as_str(r[1]) for r in wx.q(db, "select rowid, user_name from Name2Id", key)}
     me = wx.me(account)
 
     first = not state["chats"]
@@ -57,14 +65,18 @@ def collect(cfg, state):
         if last is None:
             seeded[t] = int(wx.q(db, f'select coalesce(max(local_id),0) from "{t}"', key)[0][0])
             continue
-        parts.append(f'select "{t}" as t, local_id, create_time, real_sender_id, local_type, '
+        parts.append(f"select '{t}' as t, local_id, create_time, real_sender_id, local_type, "
                      f'message_content, WCDB_CT_message_content from "{t}" where local_id > {int(last)}')
     if first or not parts:
         for t, v in seeded.items():
             state["chats"][t] = v
         save_state(state)
         return []
-    rows = wx.q(db, " union all ".join(parts) + " order by create_time", key)
+    rows = []
+    for i in range(0, len(parts), 100):
+        chunk = parts[i:i + 100]
+        rows.extend(wx.q(db, " union all ".join(chunk), key))
+    rows.sort(key=lambda r: int(r[2] or 0))
     out = []
     for t, lid, ts, rsid, lt, content, ctype in rows:
         state["chats"][t] = max(int(state["chats"].get(t, 0)), int(lid))

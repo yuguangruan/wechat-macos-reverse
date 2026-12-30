@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """把已解密的微信库整理成可查询的数据 + 可读的聊天记录。"""
-import sqlite3, os, re, json, hashlib, html, datetime, pathlib, sys
+import contextlib, sqlite3, os, re, json, hashlib, html, datetime, pathlib, sys
 from .. import zstd as zstdlib
 from .. import config as _cfg
 
@@ -78,86 +78,117 @@ def render(body, lt):
     return None
 
 # ---------- 联系人 ----------
-con = sqlite3.connect(SRC/"contact/contact.db"); con.row_factory = sqlite3.Row
-contacts = {}
-for r in con.execute("select username,alias,nick_name,remark,local_type,description from contact"):
-    u = r["username"]
-    if not u: continue
-    name = (r["remark"] or r["nick_name"] or r["alias"] or u).strip()
-    contacts[u] = dict(username=u, display=name, nick=r["nick_name"] or "", remark=r["remark"] or "",
-                       alias=r["alias"] or "", kind=("group" if u.endswith("@chatroom") else
-                       "official" if u.startswith("gh_") else "person"))
-# 群成员
-members = {}
-try:
-    for r in con.execute("select chat_room_username, member_username from chatroom_member"):
-        members.setdefault(r[0], set()).add(r[1])
-except Exception as e: print("chatroom_member:",e, file=sys.stderr)
-con.close()
+with contextlib.closing(sqlite3.connect(SRC/"contact/contact.db")) as con:
+    con.row_factory = sqlite3.Row
+    contacts = {}
+    for r in con.execute("select username,alias,nick_name,remark,local_type,description from contact"):
+        u = r["username"]
+        if not u: continue
+        name = (r["remark"] or r["nick_name"] or r["alias"] or u).strip()
+        contacts[u] = dict(username=u, display=name, nick=r["nick_name"] or "", remark=r["remark"] or "",
+                           alias=r["alias"] or "", kind=("group" if u.endswith("@chatroom") else
+                           "official" if u.startswith("gh_") else "person"))
+    # 群成员
+    members = {}
+    try:
+        for r in con.execute("select chat_room_username, member_username from chatroom_member"):
+            members.setdefault(r[0], set()).add(r[1])
+    except Exception as e: print("chatroom_member:",e, file=sys.stderr)
 
 # ---------- 会话 ----------
-ss = sqlite3.connect(SRC/"session/session.db"); ss.row_factory = sqlite3.Row
-sessions = {}
-for r in ss.execute("select username,summary,last_timestamp,unread_count,type from SessionTable"):
-    sessions[r["username"]] = dict(summary=r["summary"] or "", last_ts=r["last_timestamp"] or 0, unread=r["unread_count"] or 0)
-ss.close()
+with contextlib.closing(sqlite3.connect(SRC/"session/session.db")) as ss:
+    ss.row_factory = sqlite3.Row
+    sessions = {}
+    for r in ss.execute("select username,summary,last_timestamp,unread_count,type from SessionTable"):
+        sessions[r["username"]] = dict(summary=r["summary"] or "", last_ts=r["last_timestamp"] or 0, unread=r["unread_count"] or 0)
 
-# ---------- 用户名 -> 表名 ----------
+# ---------- 用户名 -> 表名（支持多 shard message_*.db） ----------
 cands = set(contacts) | set(sessions) | set(members)
 for s in list(members.values()): cands |= s
-msgdb = sqlite3.connect(SRC/"message/message_0.db"); msgdb.row_factory = sqlite3.Row
-id2user = {}
-for r in msgdb.execute("select rowid,user_name from Name2Id"):
-    if r["user_name"]: id2user[r["rowid"]] = r["user_name"]; cands.add(r["user_name"])
-tables = [r[0] for r in msgdb.execute("select name from sqlite_master where type='table' and name like 'Msg_%'")]
+_shard_re = re.compile(r"^message_(\d+)\.db$")
+_msg_dir = SRC/"message"
+shard_paths = sorted(
+    (p for p in _msg_dir.iterdir() if p.is_file() and _shard_re.match(p.name)),
+    key=lambda p: (int(_shard_re.match(p.name).group(1)), p.name),
+) if _msg_dir.exists() else []
+if not shard_paths:
+    shard_paths = [_msg_dir/"message_0.db"]
+
+shard_meta = []
+all_tables = set()
+for sp in shard_paths:
+    with contextlib.closing(sqlite3.connect(sp)) as mdb:
+        mdb.row_factory = sqlite3.Row
+        i2u = {}
+        for r in mdb.execute("select rowid,user_name from Name2Id"):
+            if r["user_name"]:
+                i2u[r["rowid"]] = r["user_name"]
+                cands.add(r["user_name"])
+        tbls = [r[0] for r in mdb.execute("select name from sqlite_master where type='table' and name like 'Msg_%'")]
+        all_tables.update(tbls)
+        shard_meta.append((sp, i2u, tbls))
+
 h2u = {}
 for u in cands: h2u.setdefault(md5(u), u)
 table2user = {}
 unresolved = []
-for t in tables:
+for t in sorted(all_tables):
     h = t[4:]
     if h in h2u: table2user[t] = h2u[h]
     else: unresolved.append(t)
-print(f"tables={len(tables)} resolved={len(table2user)} unresolved={len(unresolved)}")
+print(f"shards={len(shard_meta)} tables={len(all_tables)} resolved={len(table2user)} unresolved={len(unresolved)}")
 
 # ---------- 输出库 ----------
 if (OUT/"wechat.db").exists(): (OUT/"wechat.db").unlink()
-od = sqlite3.connect(OUT/"wechat.db")
-od.executescript("""
+with contextlib.closing(sqlite3.connect(OUT/"wechat.db")) as od:
+    od.executescript("""
 create table contacts(username text primary key, display text, nick text, remark text, alias text, kind text);
 create table chats(username text primary key, name text, kind text, msg_count int, first_ts int, last_ts int, summary text);
 create table messages(id integer primary key autoincrement, chat text, local_id int, ts int, sender text, sender_name text,
                       direction text, raw_type int, type text, text text);
 create index idx_msg_chat on messages(chat, ts);
 """)
-od.executemany("insert into contacts values(?,?,?,?,?,?)",
-               [(c["username"],c["display"],c["nick"],c["remark"],c["alias"],c["kind"]) for c in contacts.values()])
-od.commit()
+    od.executemany("insert into contacts values(?,?,?,?,?,?)",
+                   [(c["username"],c["display"],c["nick"],c["remark"],c["alias"],c["kind"]) for c in contacts.values()])
+    od.commit()
 
-total = 0; chat_rows = []
-for t in sorted(tables):
-    user = table2user.get(t)
-    if not user: continue
-    info = contacts.get(user, {})
-    cname = info.get("display") or sessions.get(user,{}).get("summary","") or user
-    rows = []
-    for r in msgdb.execute(f"select local_id,local_type,real_sender_id,create_time,message_content,compress_content from {t} order by create_time"):
-        body = dec(r["message_content"]) or dec(r["compress_content"])
-        snd = id2user.get(r["real_sender_id"], "")
-        snd, body = strip_sender(body, snd)
-        if not snd: snd = SELF if not user.endswith("@chatroom") else ""
-        name = "我" if snd == SELF or snd == "" and not user.endswith("@chatroom") else (contacts.get(snd,{}).get("display") or snd)
-        txt = render(body, r["local_type"]) or f"[type {r['local_type']}] {body[:120]}"
-        rows.append((user, r["local_id"], r["create_time"], snd, name,
-                     "out" if snd == SELF else "in", r["local_type"],
-                     type_name(r["local_type"]), txt))
-    if not rows: continue
-    od.executemany("insert into messages(chat,local_id,ts,sender,sender_name,direction,raw_type,type,text) values(?,?,?,?,?,?,?,?,?)", rows)
-    first, last = rows[0][2], rows[-1][2]
-    chat_rows.append((user, cname, info.get("kind","person"), len(rows), first, last, sessions.get(user,{}).get("summary","")))
-    total += len(rows)
-od.executemany("insert into chats values(?,?,?,?,?,?,?)", chat_rows)
-od.commit()
+    total = 0; chat_stats = {}
+    for sp, id2user, tbls in shard_meta:
+        with contextlib.closing(sqlite3.connect(sp)) as msgdb:
+            msgdb.row_factory = sqlite3.Row
+            for t in sorted(tbls):
+                user = table2user.get(t)
+                if not user: continue
+                cols = {r[1] for r in msgdb.execute(f"PRAGMA table_info({t})")}
+                extra = "compress_content" if "compress_content" in cols else ("WCDB_CT_message_content" if "WCDB_CT_message_content" in cols else "NULL")
+                rows = []
+                for r in msgdb.execute(f"select local_id,local_type,real_sender_id,create_time,message_content,{extra} as extra_col from {t} order by create_time"):
+                    body = dec(r["message_content"]) or (dec(r["extra_col"]) if "compress_content" in cols else "")
+                    snd = id2user.get(r["real_sender_id"], "")
+                    snd, body = strip_sender(body, snd)
+                    if not snd: snd = SELF if not user.endswith("@chatroom") else ""
+                    name = "我" if snd == SELF or snd == "" and not user.endswith("@chatroom") else (contacts.get(snd,{}).get("display") or snd)
+                    txt = render(body, r["local_type"]) or f"[type {r['local_type']}] {body[:120]}"
+                    rows.append((user, r["local_id"], r["create_time"], snd, name,
+                                 "out" if snd == SELF else "in", r["local_type"],
+                                 type_name(r["local_type"]), txt))
+                if not rows: continue
+                od.executemany("insert into messages(chat,local_id,ts,sender,sender_name,direction,raw_type,type,text) values(?,?,?,?,?,?,?,?,?)", rows)
+                first, last = rows[0][2], rows[-1][2]
+                st = chat_stats.get(user)
+                if st is None:
+                    chat_stats[user] = [len(rows), first, last]
+                else:
+                    st[0] += len(rows); st[1] = min(st[1], first); st[2] = max(st[2], last)
+                total += len(rows)
+    chat_rows = []
+    for user, (cnt, first, last) in chat_stats.items():
+        info = contacts.get(user, {})
+        cname = info.get("display") or sessions.get(user,{}).get("summary","") or user
+        chat_rows.append((user, cname, info.get("kind","person"), cnt, first, last, sessions.get(user,{}).get("summary","")))
+    od.executemany("insert into chats values(?,?,?,?,?,?,?)", chat_rows)
+    od.commit()
 print(f"chats={len(chat_rows)} messages={total}")
-json.dump({"chats":len(chat_rows),"messages":total,"contacts":len(contacts),"unresolved_tables":len(unresolved)},
-          open(OUT/"summary.json","w"), ensure_ascii=False, indent=1)
+with open(OUT/"summary.json", "w", encoding="utf-8") as f:
+    json.dump({"chats":len(chat_rows),"messages":total,"contacts":len(contacts),"unresolved_tables":len(unresolved)},
+              f, ensure_ascii=False, indent=1)

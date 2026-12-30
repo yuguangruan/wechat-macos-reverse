@@ -36,16 +36,20 @@ def cfg():
 
 
 def set_state(enabled=None, dry_run=None, chat=None, on=None):
-    c = core.cfg()
-    ar = c.setdefault("autoreply", {})
-    if enabled is not None:
-        ar["enabled"] = bool(enabled)
-    if dry_run is not None:
-        ar["dry_run"] = bool(dry_run)
-    if chat:
-        ar.setdefault("chats", {})[chat] = bool(on)
-    core.save_cfg(c)
-    return cfg()
+    with _lock:
+        c = dict(core.cfg())
+        ar = dict(c.get("autoreply") or {})
+        if enabled is not None:
+            ar["enabled"] = bool(enabled)
+        if dry_run is not None:
+            ar["dry_run"] = bool(dry_run)
+        if chat:
+            chats = dict(ar.get("chats") or {})
+            chats[chat] = bool(on)
+            ar["chats"] = chats
+        c["autoreply"] = ar
+        core.save_cfg(c)
+        return cfg()
 
 
 def log(msg):
@@ -91,15 +95,21 @@ def tick():
         if not msgs:
             continue
         last = msgs[-1]
-        if _state.get(chat) == last["ts"]:
+        with _lock:
+            last_seen = _state.get(chat)
+        if last_seen == last["ts"]:
             continue
         if last["mine"]:
-            _state[chat] = last["ts"]
+            with _lock:
+                _state[chat] = last["ts"]
             continue
         if time.time() - last["ts"] > c["max_age"]:
-            _state[chat] = last["ts"]
+            with _lock:
+                _state[chat] = last["ts"]
             continue
-        if time.time() - _state.get(chat + ":at", 0) < c["min_gap"]:
+        with _lock:
+            last_at = _state.get(chat + ":at", 0)
+        if time.time() - last_at < c["min_gap"]:
             continue
         if not _rate_ok(c["max_per_hour"]):
             log("限速：一小时内回太多了，暂停")
@@ -115,8 +125,9 @@ def tick():
             log(f"[send] {chat} → {text!r} ok={r.get('ok')} err={str(r.get('err'))[:80]}")
             with _lock:
                 _sent_times.append(time.time())
-        _state[chat] = last["ts"]
-        _state[chat + ":at"] = time.time()
+        with _lock:
+            _state[chat] = last["ts"]
+            _state[chat + ":at"] = time.time()
 
 
 def _loop():

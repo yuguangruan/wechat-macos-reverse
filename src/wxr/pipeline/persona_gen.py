@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-import sqlite3, json, re, datetime, pathlib, collections
+import collections, contextlib, datetime, json, pathlib, re, sqlite3
 from .. import config as _cfg
 
 OUT = _cfg.data_dir()/"persona"
-S = json.load(open(OUT/"persona.json"))
-db = sqlite3.connect(f"file:{_cfg.export_db()}?mode=ro", uri=True); db.row_factory = sqlite3.Row
-chats = {r["username"]: r["name"] for r in db.execute("select username,name from chats")}
-kinds = {r["username"]: r["kind"] for r in db.execute("select username,kind from chats")}
+with open(OUT/"persona.json", encoding="utf-8") as f:
+    S = json.load(f)
+with contextlib.closing(sqlite3.connect(f"file:{_cfg.export_db()}?mode=ro", uri=True)) as db:
+    db.row_factory = sqlite3.Row
+    chats = {r["username"]: r["name"] for r in db.execute("select username,name from chats")}
+    kinds = {r["username"]: r["kind"] for r in db.execute("select username,kind from chats")}
+    _raw_msgs = list(db.execute("select chat,ts,sender_name,direction,type,text from messages order by chat,ts"))
 def clean(s):
     if not s: return ""
     if s.startswith("[type 50]") or "[type 50]" in s:
@@ -15,7 +18,7 @@ def clean(s):
     if s.startswith("[type ") and "<" in s: return "[系统消息]"
     return s.strip()
 msgs = collections.defaultdict(list)
-for r in db.execute("select chat,ts,sender_name,direction,type,text from messages order by chat,ts"):
+for r in _raw_msgs:
     r = dict(r); r["text"] = clean(r["text"]); msgs[r["chat"]].append(r)
 
 CATS = [
@@ -55,16 +58,17 @@ def fmt(p):
     return "\n".join(lines)
 fewshot = "# 真实对话片段（语料，不是编的）\n\n" + "\n\n".join(fmt(p) for p in picked)
 
-_d = dict(S["top_phrases"])
-top = [w for w in ["哈哈","宝宝","哈哈哈","我的宝儿","宝儿","可以","现在","然后","捂脸","我们","那你","嗯嗯","感觉","嘿嘿"] if w in _d]
-assert len(top) >= 10, top
+_d = dict(S.get("top_phrases") or [])
+top = [w for w, _ in (S.get("top_phrases") or [])[:14]]
+priv_s = (S.get("private_vs_group") or {}).get("private") or {}
+grp_s = (S.get("private_vs_group") or {}).get("group") or {}
 prof = f"""# 语言风格画像
 
 > 语料：本机微信 2026-01-12 → 2026-11-18，**{S['out_text_msgs']:,} 条**「我」发出的文本消息（{S['turns']:,} 个说话轮次）
 
 ## 一句话
 
-极短句（中位 **{S['len_median']} 字**、平均 {S['len_mean']} 字、P90 {S['len_p90']} 字），**{S['no_punct_pct']}% 不用标点**，不用 unicode emoji，靠 `[捂脸]` 这类文字表情和「哈哈」「嗯嗯」「宝宝」撑节奏，习惯**连发**（{S['multi_msg_turn_pct']}% 的轮次是 2 条以上，平均 {S['msgs_per_turn_mean']} 条），回得很快（中位 {S['reply_latency_median_s']} 秒，{S['reply_within_60s_pct']}% 在 1 分钟内）。
+极短句（中位 **{S['len_median']} 字**、平均 {S['len_mean']} 字、P90 {S['len_p90']} 字），**{S['no_punct_pct']}% 不用标点**，不用 unicode emoji，靠 `[捂脸]` 这类文字表情和「哈哈」「嗯嗯」「宝宝」撑节奏，习惯**连发**（{S['multi_msg_turn_pct']}% 的轮次是 2 条以上，平均 {S['msgs_per_turn_mean']} 条），回得很快（中位 {S.get('reply_latency_median_s', 0)} 秒，{S.get('reply_within_60s_pct', 0)}% 在 1 分钟内）。
 
 ## 量化特征
 
@@ -79,24 +83,24 @@ prof = f"""# 语言风格画像
 | 笑（哈哈/嘿嘿） | {S['laugh_pct']}% | 主要情绪出口 |
 | 英文/拼音 | {S['ascii_letter_pct']}% | 偶尔「OK」「hhh」 |
 | 每轮条数 | 1 条 {S['msgs_per_turn_dist']['1']:,} / 2 条 {S['msgs_per_turn_dist']['2']:,} / 3 条 {S['msgs_per_turn_dist']['3']:,} … | 一半以上会拆成几条发 |
-| 回复延迟 | 中位 {S['reply_latency_median_s']}s，P90 {S['reply_latency_p90_s']}s | 属于「秒回型」 |
+| 回复延迟 | 中位 {S.get('reply_latency_median_s', 0)}s，P90 {S.get('reply_latency_p90_s', 0)}s | 属于「秒回型」 |
 | 活跃时段 | {', '.join(str(h)+'点' for h in S['active_hours_top'])} | 下午到傍晚最活跃 |
 
 ## 词汇
 
 - **口头禅**：{'、'.join(top[:14])}
 - **称呼**：{', '.join(f'{k}×{v}' for k, v in list(S['addr_terms'].items())[:6])} —— 「宝」系称呼占绝对主导
-- **文字表情**：`[捂脸]`〔{dict(S['top_phrases']).get('捂脸', 0)} 次〕、`[破涕为笑]`（≈😂，{dict(S['top_phrases']).get('破涕为笑', 0)} 次）
+- **文字表情**：`[捂脸]`〔{_d.get('捂脸', 0)} 次〕、`[破涕为笑]`（≈😂，{_d.get('破涕为笑', 0)} 次）
 - **语气化拼写**：「早吖」「好叭」「我到啰」这类把「呀/吧/了」写成「吖/叭/啰」
 
 ## 场景切换（重要）
 
 | | 私聊 | 群聊 |
 |---|---|---|
-| 条数 | {S['private_vs_group']['private']['n']:,} | {S['private_vs_group']['group']['n']:,} |
-| 平均字数 | {S['private_vs_group']['private']['len']} | {S['private_vs_group']['group']['len']} |
-| 不用标点 | {S['private_vs_group']['private']['punct']}% | {S['private_vs_group']['group']['punct']}% |
-| 语气词 | {S['private_vs_group']['private']['tone']}% | {S['private_vs_group']['group']['tone']}% |
+| 条数 | {priv_s.get('n', 0):,} | {grp_s.get('n', 0):,} |
+| 平均字数 | {priv_s.get('len', 0)} | {grp_s.get('len', 0)} |
+| 不用标点 | {priv_s.get('punct', 0)}% | {grp_s.get('punct', 0)}% |
+| 语气词 | {priv_s.get('tone', 0)}% | {grp_s.get('tone', 0)}% |
 
 **私聊更软、更短、语气词更多；群聊稍长、更平，几乎不带语气词。** 生成时要按场景切档。
 

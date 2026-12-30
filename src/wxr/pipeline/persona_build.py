@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """从导出的聊天记录里抽出「我」的语言风格画像。"""
-import sqlite3, re, json, collections, statistics, datetime, pathlib, random
+import collections, contextlib, datetime, json, pathlib, random, re, sqlite3, statistics
 
 from .. import config as _cfg
 
 OUT = _cfg.data_dir()/"persona"; OUT.mkdir(exist_ok=True)
-db = sqlite3.connect(f"file:{_cfg.export_db()}?mode=ro", uri=True); db.row_factory = sqlite3.Row
-
-chats = {r["username"]: dict(r) for r in db.execute("select * from chats")}
-all_msgs = list(db.execute("select chat,ts,sender_name,direction,type,text from messages order by chat,ts"))
+with contextlib.closing(sqlite3.connect(f"file:{_cfg.export_db()}?mode=ro", uri=True)) as db:
+    db.row_factory = sqlite3.Row
+    chats = {r["username"]: dict(r) for r in db.execute("select * from chats")}
+    all_msgs = list(db.execute("select chat,ts,sender_name,direction,type,text from messages order by chat,ts"))
 
 EMOJI = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 PUNCT = "。！？!?，,、；;：:…~～"
@@ -25,17 +25,21 @@ outs = [r for r in all_msgs if r["direction"] == "out" and is_text(r)]
 lens = sorted(len(r["text"]) for r in outs)
 stats = {}
 stats["out_text_msgs"] = len(outs)
-stats["len_mean"] = round(sum(lens)/len(lens), 2)
-stats["len_median"] = lens[len(lens)//2]
-stats["len_p90"] = lens[int(len(lens)*0.9)]
-stats["len_max"] = lens[-1]
-stats["no_punct_pct"] = round(sum(1 for r in outs if not re.search(r"[%s]" % re.escape(PUNCT), r["text"]))*100/len(outs), 1)
-stats["emoji_pct"] = round(sum(1 for r in outs if EMOJI.search(r["text"]))*100/len(outs), 1)
-stats["tone_pct"] = round(sum(1 for r in outs if re.search(r"[%s]" % TONE, r["text"]))*100/len(outs), 1)
-stats["question_pct"] = round(sum(1 for r in outs if re.search(r"[?？]", r["text"]))*100/len(outs), 1)
-stats["laugh_pct"] = round(sum(1 for r in outs if re.search(r"哈哈|嘿嘿|嘻嘻|hhh", r["text"]))*100/len(outs), 1)
-stats["ascii_letter_pct"] = round(sum(1 for r in outs if re.search(r"[A-Za-z]", r["text"]))*100/len(outs), 1)
-stats["punct_detail"] = {c: sum(1 for r in outs if c in r["text"]) for c in ["。","！","？","，","…","~","？"]}
+if outs:
+    stats["len_mean"] = round(sum(lens)/len(lens), 2)
+    stats["len_median"] = lens[len(lens)//2]
+    stats["len_p90"] = lens[int(len(lens)*0.9)]
+    stats["len_max"] = lens[-1]
+    stats["no_punct_pct"] = round(sum(1 for r in outs if not re.search(r"[%s]" % re.escape(PUNCT), r["text"]))*100/len(outs), 1)
+    stats["emoji_pct"] = round(sum(1 for r in outs if EMOJI.search(r["text"]))*100/len(outs), 1)
+    stats["tone_pct"] = round(sum(1 for r in outs if re.search(r"[%s]" % TONE, r["text"]))*100/len(outs), 1)
+    stats["question_pct"] = round(sum(1 for r in outs if re.search(r"[?？]", r["text"]))*100/len(outs), 1)
+    stats["laugh_pct"] = round(sum(1 for r in outs if re.search(r"哈哈|嘿嘿|嘻嘻|hhh", r["text"]))*100/len(outs), 1)
+    stats["ascii_letter_pct"] = round(sum(1 for r in outs if re.search(r"[A-Za-z]", r["text"]))*100/len(outs), 1)
+else:
+    stats.update(len_mean=0, len_median=0, len_p90=0, len_max=0, no_punct_pct=0,
+                 emoji_pct=0, tone_pct=0, question_pct=0, laugh_pct=0, ascii_letter_pct=0)
+stats["punct_detail"] = {c: sum(1 for r in outs if c in r["text"]) for c in ["。","！","？","，","…","~"]}
 
 # 连发段数 / 每段条数
 bursts = []
@@ -54,9 +58,9 @@ for chat, rows in groups.items():
     if n: bursts.append((chat, n))
 bl = [n for _, n in bursts]
 stats["turns"] = len(bl)
-stats["msgs_per_turn_mean"] = round(sum(bl)/len(bl), 2)
+stats["msgs_per_turn_mean"] = round(sum(bl)/len(bl), 2) if bl else 0
 stats["msgs_per_turn_dist"] = {k: sum(1 for x in bl if x == k) for k in range(1, 7)}
-stats["multi_msg_turn_pct"] = round(sum(1 for x in bl if x >= 2)*100/len(bl), 1)
+stats["multi_msg_turn_pct"] = round(sum(1 for x in bl if x >= 2)*100/len(bl), 1) if bl else 0
 
 # 回复延迟
 lat = []
@@ -133,7 +137,8 @@ for chat, rows in groups.items():
 per_chat.sort(key=lambda x: -x["n"])
 stats["per_chat"] = per_chat[:12]
 
-json.dump(stats, open(OUT/"persona.json", "w"), ensure_ascii=False, indent=1)
+with open(OUT/"persona.json", "w", encoding="utf-8") as f:
+    json.dump(stats, f, ensure_ascii=False, indent=1)
 print(json.dumps({k: v for k, v in stats.items() if k not in ("top_phrases","per_chat","openers","closers")}, ensure_ascii=False, indent=1))
 print("TOP:", stats["top_phrases"][:25])
 print("OPENERS:", stats["openers"][:8])

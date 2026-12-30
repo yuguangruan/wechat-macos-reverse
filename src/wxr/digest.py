@@ -52,6 +52,7 @@ def collect(account, d, names, sessions, me):
 
     id2user = {}
     for rowid, uname in wx.q(md, "select rowid,user_name from Name2Id", key):
+        uname = wx._as_str(uname)
         if uname:
             id2user[int(rowid)] = uname
 
@@ -123,7 +124,7 @@ def render(day, rows, me):
 
 
 def push(text, cfg):
-    url = cfg.get("wecom_webhook") or ""
+    url = cfg.get("wecom_webhook") or (cfg.get("channels") or {}).get("wecom_webhook") or ""
     if not url:
         print("[push] config.json 里没有 wecom_webhook，跳过", file=sys.stderr)
         return False
@@ -142,8 +143,7 @@ def main():
     a = ap.parse_args()
 
     day = dt.date.fromisoformat(a.date) if a.date else dt.date.today()
-    cfg_path = _cfg.state_path("config.json")
-    cfg = json.load(open(cfg_path)) if cfg_path.exists() else _cfg.load()
+    cfg = dict(_cfg.load())
     names = wx.names(a.account)
     sessions = wx.chats(a.account)
     me = wx.me(a.account)

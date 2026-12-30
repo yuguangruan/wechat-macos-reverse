@@ -2754,7 +2754,7 @@ static int op_sync_poll(const char *js, char *data, int n, int *code) {
 
     for (size_t i = 0; i < batch.size() && k < n - 1024; i++) {
         const SyncMsgRow &r = batch[i];
-        static char e_from[512], e_to[512], e_snd[512];
+        char e_from[512], e_to[512], e_snd[512];
         jesc(r.from_user, e_from, sizeof e_from);
         jesc(r.to_user, e_to, sizeof e_to);
         jesc(r.sender, e_snd, sizeof e_snd);
@@ -2784,8 +2784,10 @@ static int op_dat_keys(const char *js, char *data, int n, int *code) {
     MediaInfo mi = resolve_media_info();
     if (!mi.ok) {
         *code = 5;
+        char e_err[256] = {0};
+        jesc(mi.err[0] ? mi.err : "media resolver failed", e_err, sizeof e_err);
         return snprintf(data, n, "{\"error\":\"%s\",\"xor_fn\":\"0x%llx\",\"aes_fn\":\"0x%llx\"}",
-                        mi.err[0] ? mi.err : "media resolver failed",
+                        e_err,
                         (unsigned long long)mi.dat_get_xor_key,
                         (unsigned long long)mi.dat_get_aes_key);
     }
@@ -3756,7 +3758,8 @@ static int op_friends(const char *js, char *data, int n, int *code) {
 static RawCgiResult wx_send_text_cgi(const char *to_wxid, const char *text,
                                      uint64_t *msg_id_out = nullptr,
                                      uint64_t *new_msg_id_out = nullptr,
-                                     uint32_t *create_time_out = nullptr) {
+                                     uint32_t *create_time_out = nullptr,
+                                     const char *msg_source = nullptr) {
     static std::atomic<uint32_t> seq{1};
     uint32_t now_ts = (uint32_t)time(NULL);
     uint32_t cid = (now_ts ^ (seq.fetch_add(1) << 16)) & 0x7FFFFFFFu;
@@ -3768,6 +3771,7 @@ static RawCgiResult wx_send_text_cgi(const char *to_wxid, const char *text,
     item.u32(3, 1);       // type = 1 (Text)
     item.u32(4, now_ts);
     item.u32(5, cid);
+    if (msg_source && msg_source[0]) item.str(6, msg_source);
     item.u32(7, 0);
 
     PbW w;
@@ -3784,7 +3788,7 @@ static RawCgiResult wx_send_text_cgi(const char *to_wxid, const char *text,
             uint32_t f = (uint32_t)(k >> 3), wt = (uint32_t)(k & 7);
             if (wt == 2 && f == 3) {
                 uint64_t sl = 0;
-                if (!pb_read_varint(p, len, &off, &sl) || off + sl > len) break;
+                if (!pb_read_varint(p, len, &off, &sl) || sl > len - off) break;
                 const uint8_t *sp = p + off; size_t soff = 0;
                 while (soff < sl) {
                     uint64_t sk = 0;
@@ -4038,19 +4042,79 @@ static NSString *keyboard_send(NSString *to, NSString *body) {
 
 // ═══════════════════════════ 迷你 JSON ═══════════════════════════
 static const char *json_find(const char *js, const char *key) {
-    char pat[64];
-    snprintf(pat, sizeof pat, "\"%s\"", key);
-    const char *p = strstr(js, pat);
-    if (!p) return NULL;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return NULL;
+    if (!js || !key || !key[0]) return NULL;
+    size_t klen = strlen(key);
+    const char *p = js;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{') return NULL;
     p++;
-    while (*p == ' ' || *p == '\t') p++;
-    return p;
+    int depth = 1;
+    while (*p && depth > 0) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (!*p || *p == '}') break;
+        if (depth == 1 && *p == '"') {
+            p++;
+            const char *ks = p;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p += 2;
+                else p++;
+            }
+            size_t got = (size_t)(p - ks);
+            if (*p != '"') return NULL;
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (*p != ':') return NULL;
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (got == klen && memcmp(ks, key, klen) == 0) return p;
+            // Skip value at depth 1
+            if (*p == '"') {
+                p++;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && p[1]) p += 2;
+                    else p++;
+                }
+                if (*p == '"') p++;
+            } else if (*p == '{' || *p == '[') {
+                int vdepth = 1;
+                p++;
+                while (*p && vdepth > 0) {
+                    if (*p == '"') {
+                        p++;
+                        while (*p && *p != '"') {
+                            if (*p == '\\' && p[1]) p += 2;
+                            else p++;
+                        }
+                        if (*p == '"') p++;
+                        continue;
+                    }
+                    if (*p == '{' || *p == '[') vdepth++;
+                    else if (*p == '}' || *p == ']') vdepth--;
+                    p++;
+                }
+            } else {
+                while (*p && *p != ',' && *p != '}') p++;
+            }
+            continue;
+        }
+        if (*p == '{' || *p == '[') depth++;
+        else if (*p == '}' || *p == ']') depth--;
+        else if (*p == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) p += 2;
+                else p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+        p++;
+    }
+    return NULL;
 }
 
 static bool jstr(const char *js, const char *key, char *out, int n) {
+    if (!out || n <= 0) return false;
     const char *p = json_find(js, key);
     if (!p) return false;
     if (*p != '"') return false;
@@ -4067,10 +4131,28 @@ static bool jstr(const char *js, const char *key, char *out, int n) {
                 case 'f': out[i++] = '\f'; break;
                 case 'u': {
                     unsigned cp = 0;
-                    if (sscanf(p + 1, "%4x", &cp) == 1) {
-                        if (cp < 0x80) out[i++] = (char)cp;
-                        else if (cp < 0x800) { out[i++] = (char)(0xC0 | (cp >> 6)); out[i++] = (char)(0x80 | (cp & 0x3F)); }
-                        else { out[i++] = (char)(0xE0 | (cp >> 12)); out[i++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[i++] = (char)(0x80 | (cp & 0x3F)); }
+                    bool ok4 = p[1] && p[2] && p[3] && p[4];
+                    if (ok4 && sscanf(p + 1, "%4x", &cp) == 1) {
+                        if (cp < 0x80) {
+                            if (i < n - 1) out[i++] = (char)cp;
+                        } else if (cp < 0x800) {
+                            if (i < n - 2) {
+                                out[i++] = (char)(0xC0 | (cp >> 6));
+                                out[i++] = (char)(0x80 | (cp & 0x3F));
+                            } else {
+                                p += 4;
+                                goto done;
+                            }
+                        } else {
+                            if (i < n - 3) {
+                                out[i++] = (char)(0xE0 | (cp >> 12));
+                                out[i++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                                out[i++] = (char)(0x80 | (cp & 0x3F));
+                            } else {
+                                p += 4;
+                                goto done;
+                            }
+                        }
                         p += 4;
                     }
                     break;
@@ -4080,6 +4162,7 @@ static bool jstr(const char *js, const char *key, char *out, int n) {
             p++;
         } else out[i++] = *p++;
     }
+done:
     out[i] = 0;
     return true;
 }
@@ -4110,12 +4193,15 @@ static void jesc(const char *s, char *out, int n) {
 struct LogRow { time_t ts; char op[16]; int ok, code, ms; };
 static LogRow g_log[32];
 static int g_logn;
+static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void logrow(const char *op, int ok, int code, int ms) {
+    pthread_mutex_lock(&g_log_lock);
     LogRow &r = g_log[g_logn % 32];
     r.ts = time(NULL); snprintf(r.op, sizeof r.op, "%s", op);
     r.ok = ok; r.code = code; r.ms = ms;
     g_logn++;
+    pthread_mutex_unlock(&g_log_lock);
 }
 
 // ═══════════════════════════ 主线程投递 ═══════════════════════════
@@ -4288,11 +4374,13 @@ static void open_chat_by_search(NSString *to) {
 
 static int op_send(const char *js, char *data, int n, int *code) {
     char text[32768] = {0}, chat[512] = {0}, wxid[512] = {0}, via[32] = "core";
+    char msg_source[4096] = {0};
     int action = 0, dry = 0, sw = 0;
     if (!jstr(js, "text", text, sizeof text) || !text[0]) { *code = 1; return snprintf(data, n, "{\"error\":\"empty text\"}"); }
     jstr(js, "chat", chat, sizeof chat);
     jstr(js, "wxid", wxid, sizeof wxid);
     jstr(js, "via", via, sizeof via);
+    jstr(js, "msg_source", msg_source, sizeof msg_source);
     jint(js, "action", &action);
     if (jint(js, "dry", &dry) && dry) { }
     const char *dryp = json_find(js, "dry");
@@ -4340,14 +4428,14 @@ static int op_send(const char *js, char *data, int n, int *code) {
     }
 
 #ifndef WXAGENT_CLI
-    // 路线 CGI：direct SendCgiCore newsendmsg (522) — 或 via=core 失败时自动回落
+    // 路线 CGI：direct SendCgiCore newsendmsg (522) — 或 via=core 失败/含 msg_source 时自动走 CGI
     if (!strcmp(via, "cgi")) {
         if (!core_to || !core_to[0]) {
             *code = 1;
             return snprintf(data, n, "{\"via\":\"cgi\",\"error\":\"missing wxid/chat\"}");
         }
         uint64_t mid = 0, nmid = 0; uint32_t cts = 0;
-        RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts);
+        RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts, msg_source);
         if (cr.ok) {
             *code = 0;
             char esc_to[256] = {0};
@@ -4360,11 +4448,25 @@ static int op_send(const char *js, char *data, int n, int *code) {
         return fmt_cgi_result(cr, data, n, code);
     }
 
-    // 路线 K：非 UI 底层 Core SendText 直发（不切窗口；若 CoSendTextMessage 返 0 则自动走 NewSendMsg CGI）
+    // 路线 K：非 UI 底层 Core SendText 直发（不切窗口；若带 msg_source 或 CoSendTextMessage 返 0 则自动走 NewSendMsg CGI）
     bool want_core = !strcmp(via, "core");
     bool try_core = want_core || (!strcmp(via, "auto") && (wxid[0] || looks_like_wxid(chat)));
     char core_err[128] = {0};
     if (try_core) {
+        if (msg_source[0] && core_to && core_to[0]) {
+            uint64_t mid = 0, nmid = 0; uint32_t cts = 0;
+            RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts, msg_source);
+            if (cr.ok) {
+                *code = 0;
+                char esc_to[256] = {0};
+                jesc(core_to, esc_to, sizeof esc_to);
+                return snprintf(data, n,
+                    "{\"via\":\"core->cgi\",\"task_id\":%u,\"wxid\":\"%s\",\"msg_id\":%llu,"
+                    "\"new_msg_id\":%llu,\"create_time\":%u,\"ret\":0}",
+                    cr.task_id, esc_to, (unsigned long long)mid, (unsigned long long)nmid, cts);
+            }
+            return fmt_cgi_result(cr, data, n, code);
+        }
         CoreSendInfo cc = resolve_core_chain();
         CoreHandlesDiag ch = core_probe_or_send(cc, core_to, text, true);
         if (ch.ok) {
@@ -4377,7 +4479,7 @@ static int op_send(const char *js, char *data, int n, int *code) {
         }
         if (core_to && core_to[0] && looks_like_wxid(core_to)) {
             uint64_t mid = 0, nmid = 0; uint32_t cts = 0;
-            RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts);
+            RawCgiResult cr = wx_send_text_cgi(core_to, text, &mid, &nmid, &cts, msg_source);
             if (cr.ok) {
                 *code = 0;
                 char esc_to[256] = {0};
@@ -5592,8 +5694,10 @@ static void handle(const char *line, char *out, int outn) {
     struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
     int ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
     logrow(op, ok, code, ms);
+    char e_id[256] = {0};
+    jesc(id, e_id, sizeof e_id);
     snprintf(out, outn, "{\"id\":\"%s\",\"ok\":%s,\"code\":%d,\"data\":%s,\"ms\":%d}\n",
-             id, ok ? "true" : "false", code, data, ms);
+             e_id, ok ? "true" : "false", code, data, ms);
     free(data);
 }
 

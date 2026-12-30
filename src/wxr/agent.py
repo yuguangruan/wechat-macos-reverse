@@ -135,12 +135,14 @@ def capture(timeout: float = 5.0) -> dict:
 
 def send(chat: str, text: str, dry: bool = False, action: int = 0,
          switch_chat: bool = False, timeout: float = 30.0,
-         via: str | None = "core", wxid: str | None = None) -> dict:
+         via: str | None = "core", wxid: str | None = None,
+         msg_source: str | None = None) -> dict:
     """发送。默认 via=core 走底层 Core SendText 直发（无 UI 层，不切窗口/不碰界面）；
     仓库内仍保留 via=slot / key / auto 作为可选回退方案。
     """
     return call("send", timeout, chat=chat or "", text=text, dry=dry,
-                action=action, switch_chat=switch_chat, via=via, wxid=wxid)
+                action=action, switch_chat=switch_chat, via=via, wxid=wxid,
+                msg_source=msg_source or None)
 
 
 # ── Batch 1: Raw-PB CGI / 拍一拍 / 消息撤回 ──

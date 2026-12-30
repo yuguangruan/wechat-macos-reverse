@@ -267,8 +267,71 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string", "description": "发送文本正文"},
                 "via": {"type": "string", "enum": ["core", "cgi", "auto", "slot", "key"], "default": "core"},
                 "dry": {"type": "boolean", "description": "干跑校验，不实际发送", "default": False},
+                "at_list": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：群聊 @ 提及 wxid 列表（支持 notify@all）",
+                },
+                "reply_context": {
+                    "type": "object",
+                    "description": "可选：直接透传 wx_recent_events 返回的 reply_context",
+                },
+                "quote_fallback": {
+                    "type": "boolean",
+                    "description": "可选：是否允许在原生引用未启用时降级为文本引用前缀（默认 false）",
+                    "default": False,
+                },
+                "split_long": {
+                    "type": "boolean",
+                    "description": "可选：长文本自动安全分片发送（默认 false）",
+                    "default": False,
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "可选：分片单块字符上限（默认 2000，范围 100-8000）",
+                    "default": 2000,
+                },
+                "client_request_id": {
+                    "type": "string",
+                    "description": "可选：幂等去重键（相同 ID 与内容返回 cached 结果）",
+                },
             },
             "required": ["chat", "text"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "wx_send_batch",
+        "min_profile": "assistant",
+        "description": "批量发送多条文本消息（批前全量校验，默认上限 20 条，逐项受 --allow-chats 白名单限制）。",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "chat": {"type": "string"},
+                            "wxid": {"type": "string"},
+                            "text": {"type": "string"},
+                            "via": {"type": "string", "enum": ["core", "cgi", "auto", "slot", "key"]},
+                            "at_list": {"type": "array", "items": {"type": "string"}},
+                            "client_request_id": {"type": "string"},
+                        },
+                        "required": ["text"],
+                    },
+                    "description": "待发送消息数组（最多 20 条，每项需包含 chat 或 wxid 及 text）",
+                },
+                "via": {"type": "string", "enum": ["core", "cgi", "auto", "slot", "key"], "default": "core"},
+                "dry": {"type": "boolean", "default": False},
+                "delay_ms": {"type": "integer", "default": 0, "description": "项间延迟毫秒（0-5000）"},
+                "stop_on_error": {"type": "boolean", "default": False},
+                "split_long": {"type": "boolean", "default": False},
+                "max_chars": {"type": "integer", "default": 2000},
+            },
+            "required": ["items"],
             "additionalProperties": False,
         },
     },
@@ -553,12 +616,32 @@ def execute_tool(cfg: McpConfig, name: str, args: dict[str, Any] | None) -> dict
         text = str(a.get("text") or "")
         _check_allowlist(cfg, chat)
         dry = bool(a.get("dry")) or cfg.dry_send
-        return _http_call(
-            cfg,
-            "POST",
-            "/api/send",
-            body={"chat": chat, "text": text, "via": a.get("via") or "core", "dry": dry},
-        )
+        body: dict[str, Any] = {"chat": chat, "text": text, "via": a.get("via") or "core", "dry": dry}
+        for opt_k in ("at_list", "reply_context", "quote_fallback", "split_long", "max_chars", "client_request_id"):
+            if opt_k in a and a[opt_k] is not None:
+                body[opt_k] = a[opt_k]
+        return _http_call(cfg, "POST", "/api/send", body=body)
+
+    if name == "wx_send_batch":
+        items = a.get("items") or []
+        if not isinstance(items, list) or not items:
+            raise ValueError("items 必须为非空数组")
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise ValueError(f"items[{idx}] 必须为对象")
+            target = str(item.get("chat") or item.get("wxid") or "").strip()
+            _check_allowlist(cfg, target)
+        dry = bool(a.get("dry")) or cfg.dry_send
+        body = {
+            "items": items,
+            "via": a.get("via") or "core",
+            "dry": dry,
+            "delay_ms": int(a.get("delay_ms") or 0),
+            "stop_on_error": bool(a.get("stop_on_error", False)),
+            "split_long": bool(a.get("split_long", False)),
+            "max_chars": int(a.get("max_chars") or 2000),
+        }
+        return _http_call(cfg, "POST", "/api/send/batch", body=body)
 
     if name == "wx_pat":
         chat = str(a.get("chat") or "").strip()
@@ -877,7 +960,13 @@ def serve_http(cfg: McpConfig, host: str = "127.0.0.1", port: int = 8780, cors: 
         def do_POST(self):
             if self.path not in ("/mcp", "/"):
                 return self._send_json({"ok": False, "error": "Not found"}, 404)
-            n = int(self.headers.get("Content-Length") or 0)
+            raw_cl = self.headers.get("Content-Length") or "0"
+            try:
+                n = int(raw_cl)
+            except ValueError:
+                return self._send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid Content-Length"}}, 400)
+            if n < 0 or n > 16 * 1024 * 1024:
+                return self._send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Body size out of range"}}, 400)
             try:
                 msg = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
             except Exception as e:

@@ -30,17 +30,22 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import hashlib
 import hmac
+import html
 import json
+import math
 import os
 import pathlib
 import queue
+import re
 import threading
 import time
 import traceback
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -90,6 +95,642 @@ _MSG_KIND = {
     48: "位置", 49: "卡片", 50: "通话", 10000: "系统", 10002: "撤回",
 }
 
+_REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_APPMSG_RE = re.compile(r"<appmsg\b[^>]*>(.*?)</appmsg>", re.IGNORECASE | re.DOTALL)
+_APPMSG_TYPE_RE = re.compile(r"<type>\s*(\d+)\s*</type>", re.IGNORECASE)
+_APPMSG_TITLE_RE = re.compile(r"<title>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_CDATA_RE = re.compile(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", re.DOTALL)
+_APPMSG_SUBTYPE = {
+    5: "link",
+    6: "file",
+    8: "emoji",
+    19: "chat_record",
+    33: "miniprogram",
+    36: "miniprogram",
+    57: "quote",
+}
+
+
+def _error_code(http_status: int, agent_code: int | None = None) -> str:
+    if agent_code is not None:
+        mapped = {
+            1: "BAD_REQUEST",
+            2: "NOT_FOUND",
+            3: "CONFLICT",
+            5: "BAD_GATEWAY",
+            6: "RESOLVE_FAILED",
+            7: "AGENT_UNAVAILABLE",
+        }.get(agent_code)
+        if mapped:
+            return mapped
+    return {
+        400: "BAD_REQUEST",
+        401: "UNAUTHORIZED",
+        404: "NOT_FOUND",
+        409: "CONFLICT",
+        422: "UNPROCESSABLE_ENTITY",
+        429: "RATE_LIMITED",
+        502: "BAD_GATEWAY",
+        503: "AGENT_UNAVAILABLE",
+    }.get(http_status, "INTERNAL_ERROR")
+
+
+def _normalize_webhook_events(raw) -> tuple[list[str], str]:
+    if isinstance(raw, str):
+        parts = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        if not all(isinstance(x, str) for x in raw):
+            return [], "events 必须是字符串数组"
+        parts = list(raw)
+    else:
+        return [], "events 必须是字符串数组"
+    out: list[str] = []
+    for item in parts:
+        tok = item.strip().lower()
+        if tok and tok not in out:
+            out.append(tok)
+    return (out or ["*"]), ""
+
+
+def _chat_kind(chat: str) -> str:
+    return {
+        "chatroom": "group",
+        "friend": "private",
+        "official": "official",
+        "system": "system",
+    }.get(_wxid_kind(chat or ""), "private")
+
+
+def _extract_event_meta(msg_type: int, raw_content: str) -> dict | None:
+    if msg_type == 37:
+        return {"subtype": "friend_request"}
+    if msg_type == 42:
+        return {"subtype": "contact_card"}
+    if msg_type == 49 and raw_content:
+        try:
+            m_app = _APPMSG_RE.search(raw_content)
+            scope = m_app.group(1) if m_app else raw_content
+            meta: dict = {}
+            m_type = _APPMSG_TYPE_RE.search(scope)
+            if m_type:
+                app_type = int(m_type.group(1))
+                meta["app_type"] = app_type
+                if app_type in _APPMSG_SUBTYPE:
+                    meta["subtype"] = _APPMSG_SUBTYPE[app_type]
+            m_title = _APPMSG_TITLE_RE.search(scope)
+            if m_title:
+                t = m_title.group(1)
+                m_cd = _CDATA_RE.match(t)
+                if m_cd:
+                    t = m_cd.group(1)
+                t = " ".join(html.unescape(t).split())
+                if t:
+                    meta["title"] = t[:120]
+            return meta or None
+        except Exception:                                  # noqa: BLE001
+            return None
+    return None
+
+
+_CLIENT_REQ_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_AT_WXID_BAD_RE = re.compile(r"[\s<>&\"',]")
+_VALID_VIAS = ("core", "cgi", "auto", "slot", "key")
+_SENTENCE_BREAKS = "。！？.!?;；"
+_MAX_CHUNK_BYTES = 24000
+_IDEM_TTL_SEC = 600.0
+_IDEM_MAX_ENTRIES = 1024
+
+SEND_MIN_INTERVAL_MS = 0
+
+
+class _IdempotencyStore:
+    """线程安全的发送幂等去重表（OrderedDict + TTL + SHA-256 指纹冲突检测）。"""
+
+    def __init__(self, ttl_sec: float = _IDEM_TTL_SEC, max_entries: int = _IDEM_MAX_ENTRIES):
+        self._lock = threading.Lock()
+        self._ttl = float(ttl_sec)
+        self._max = int(max_entries)
+        self._entries: collections.OrderedDict[str, tuple[float, str, dict, int]] = collections.OrderedDict()
+
+    def _prune(self, now: float):
+        expired = [k for k, (ts, _fp, _resp, _code) in self._entries.items() if now - ts >= self._ttl]
+        for k in expired:
+            self._entries.pop(k, None)
+        while len(self._entries) > self._max:
+            self._entries.popitem(last=False)
+
+    def lookup(self, key: str, fingerprint: str) -> tuple[str, dict | None, int]:
+        now = time.monotonic()
+        with self._lock:
+            self._prune(now)
+            item = self._entries.get(key)
+            if not item:
+                return "miss", None, 0
+            _ts, fp, resp, code = item
+            if fp != fingerprint:
+                return "conflict", None, 409
+            self._entries.move_to_end(key)
+            return "hit", dict(resp), code
+
+    def store(self, key: str, fingerprint: str, response: dict, http_code: int):
+        now = time.monotonic()
+        snap = {k: v for k, v in response.items() if k not in ("request_id", "deduplicated")}
+        with self._lock:
+            self._prune(now)
+            self._entries[key] = (now, fingerprint, snap, int(http_code))
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+
+
+class _SendRateLimiter:
+    """可选的发送防刷限流器（min_interval_ms <= 0 表示关闭）。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._last_mono: float = 0.0
+
+    def check_and_mark(self, min_interval_ms: int) -> tuple[bool, int, int]:
+        if min_interval_ms <= 0:
+            return True, 0, 0
+        now = time.monotonic()
+        with self._lock:
+            if self._last_mono > 0.0:
+                elapsed_ms = (now - self._last_mono) * 1000.0
+                if elapsed_ms < min_interval_ms:
+                    rem_ms = max(1, int(math.ceil(min_interval_ms - elapsed_ms)))
+                    rem_s = max(1, int(math.ceil(rem_ms / 1000.0)))
+                    return False, rem_s, rem_ms
+            self._last_mono = now
+            return True, 0, 0
+
+
+_IDEMPOTENCY = _IdempotencyStore()
+_RATE_LIMITER = _SendRateLimiter()
+
+
+def _parse_at_list(raw) -> tuple[list[str], str]:
+    if raw is None or raw == "":
+        return [], ""
+    if isinstance(raw, str):
+        parts = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        if not all(isinstance(x, str) for x in raw):
+            return [], "at_list 必须是字符串数组"
+        parts = list(raw)
+    else:
+        return [], "at_list 必须是字符串数组"
+    out: list[str] = []
+    for item in parts:
+        u = item.strip()
+        if not u:
+            continue
+        if _AT_WXID_BAD_RE.search(u):
+            return [], f"非法 @ 提及 wxid: {u}"
+        if u not in out:
+            out.append(u)
+    return out, ""
+
+
+def _build_at_msgsource(at_list: list[str]) -> str:
+    escaped = ",".join(html.escape(x, quote=True) for x in at_list)
+    return f"<msgsource><atuserlist>{escaped}</atuserlist></msgsource>"
+
+
+def _parse_reply_to(raw) -> tuple[dict | None, str]:
+    if raw is None or raw == "":
+        return None, ""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw <= 0:
+            return None, "reply_to new_msg_id 必须为正整数"
+        return {"new_msg_id": str(raw), "msg_type": 1, "sender": "", "sender_name": "", "chat": "", "create_time": 0, "text": ""}, ""
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s.isdigit() or int(s) <= 0:
+            return None, "reply_to 必须为正整数 new_msg_id 或 reply_context 对象"
+        return {"new_msg_id": s, "msg_type": 1, "sender": "", "sender_name": "", "chat": "", "create_time": 0, "text": ""}, ""
+    if isinstance(raw, dict):
+        nid_raw = raw.get("new_msg_id")
+        nid_s = str(nid_raw).strip() if nid_raw is not None else ""
+        if not nid_s.isdigit() or int(nid_s) <= 0:
+            return None, "reply_context.new_msg_id 必须为正整数或数字字符串"
+        return {
+            "new_msg_id": nid_s,
+            "msg_type": int(raw.get("msg_type") or 1),
+            "sender": str(raw.get("sender") or raw.get("from_user") or "").strip(),
+            "sender_name": str(raw.get("sender_name") or "").strip(),
+            "chat": str(raw.get("chat") or "").strip(),
+            "create_time": int(raw.get("create_time") or 0),
+            "text": str(raw.get("text") or raw.get("content") or ""),
+        }, ""
+    return None, "reply_to 格式非法（应为 new_msg_id 或 reply_context 对象）"
+
+
+def _build_quote_appmsg_xml(text: str, reply_ctx: dict, quote_content: str = "") -> str:
+    xe = lambda s: html.escape(str(s or ""), quote=True)
+    content = quote_content if quote_content else (reply_ctx.get("text") or "")
+    return (
+        '<appmsg appid="" sdkver="0">'
+        f"<title>{xe(text)}</title>"
+        "<type>57</type>"
+        "<refermsg>"
+        f"<type>{int(reply_ctx.get('msg_type') or 1)}</type>"
+        f"<svrid>{xe(reply_ctx.get('new_msg_id'))}</svrid>"
+        f"<fromusr>{xe(reply_ctx.get('sender'))}</fromusr>"
+        f"<chatusr>{xe(reply_ctx.get('chat'))}</chatusr>"
+        f"<displayname>{xe(reply_ctx.get('sender_name') or reply_ctx.get('sender'))}</displayname>"
+        f"<content>{xe(content)}</content>"
+        "</refermsg>"
+        "</appmsg>"
+    )
+
+
+def _format_quote_prefix(text: str, reply_ctx: dict, quote_content: str = "") -> str:
+    who = (reply_ctx.get("sender_name") or reply_ctx.get("sender") or "消息").strip()
+    raw_snip = (quote_content if quote_content else (reply_ctx.get("text") or "")).strip()
+    if raw_snip:
+        snip = " ".join(raw_snip.split())
+        if len(snip) > 60:
+            snip = snip[:57] + "..."
+        header = f"「{who}: {snip}」"
+    else:
+        header = f"「回复 {who} #{reply_ctx.get('new_msg_id')}」"
+    return f"{header}\n────────\n{text}"
+
+
+def _chunk_text(text: str, max_chars: int = 2000, max_bytes: int = _MAX_CHUNK_BYTES) -> list[str]:
+    """确定性安全分片：优先 \\n\\n → \\n → 句末标点 → 空白 → 硬切分，同时限制字符数与 UTF-8 字节数。"""
+    if not text:
+        return []
+    cap_c = max(1, int(max_chars))
+    cap_b = max(4, int(max_bytes))
+
+    def fits(s: str) -> bool:
+        return len(s) <= cap_c and len(s.encode("utf-8")) <= cap_b
+
+    if fits(text):
+        return [text]
+
+    chunks: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        hi = min(n, pos + cap_c)
+        cand = text[pos:hi]
+        while len(cand.encode("utf-8")) > cap_b and len(cand) > 1:
+            hi -= max(1, (len(cand.encode("utf-8")) - cap_b) // 3)
+            hi = max(pos + 1, hi)
+            cand = text[pos:hi]
+        if hi >= n:
+            chunks.append(cand)
+            break
+        split_at = -1
+        # 1) paragraph break
+        idx = cand.rfind("\n\n")
+        if idx >= len(cand) // 3:
+            split_at = idx + 2
+        # 2) line break
+        if split_at < 0:
+            idx = cand.rfind("\n")
+            if idx >= len(cand) // 3:
+                split_at = idx + 1
+        # 3) sentence punctuation
+        if split_at < 0:
+            for j in range(len(cand) - 1, max(0, len(cand) // 3 - 1), -1):
+                if cand[j] in _SENTENCE_BREAKS:
+                    split_at = j + 1
+                    break
+        # 4) whitespace
+        if split_at < 0:
+            for j in range(len(cand) - 1, max(0, len(cand) // 3 - 1), -1):
+                if cand[j].isspace():
+                    split_at = j + 1
+                    break
+        if split_at <= 0:
+            split_at = len(cand)
+        piece = text[pos:pos + split_at]
+        chunks.append(piece)
+        pos += split_at
+    return [c for c in chunks if c]
+
+
+def _validate_send_request(b: dict) -> tuple[dict | None, str]:
+    if not isinstance(b, dict):
+        return None, "请求项必须是 JSON 对象"
+    chat = (b.get("chat") or "").strip() if isinstance(b.get("chat"), str) else ""
+    wxid = (b.get("wxid") or "").strip() if isinstance(b.get("wxid"), str) else ""
+    text = b.get("text") if isinstance(b.get("text"), str) else ""
+    via = ((b.get("via") or "core").strip() if isinstance(b.get("via") or "core", str) else "")
+    if via not in _VALID_VIAS:
+        return None, f"不支持的 via: {via}"
+    if not (chat or wxid) or not text:
+        return None, "缺 chat/wxid 或 text"
+
+    raw_cid = b.get("client_request_id")
+    client_req_id = ""
+    if raw_cid is not None and raw_cid != "":
+        if not isinstance(raw_cid, str) or not _CLIENT_REQ_ID_RE.match(raw_cid.strip()):
+            return None, "非法 client_request_id（仅允许 [A-Za-z0-9._:-]{1,128}）"
+        client_req_id = raw_cid.strip()
+
+    raw_at = b.get("at_list") if "at_list" in b else b.get("mentions")
+    at_list, at_err = _parse_at_list(raw_at)
+    if at_err:
+        return None, at_err
+
+    raw_reply = b.get("reply_to") if "reply_to" in b else b.get("reply_context")
+    reply_ctx, rep_err = _parse_reply_to(raw_reply)
+    if rep_err:
+        return None, rep_err
+
+    quote_mode = str(b.get("quote_mode") or "").strip().lower()
+    if quote_mode not in ("", "cgi", "rawcgi", "prefix"):
+        return None, f"不支持的 quote_mode: {quote_mode}"
+    quote_fallback = bool(b.get("quote_fallback", False))
+    quote_content = str(b.get("quote_content") or "") if b.get("quote_content") is not None else ""
+
+    split_long = bool(b.get("split_long", False))
+    try:
+        max_chars = int(b.get("max_chars", 2000))
+    except (TypeError, ValueError):
+        return None, "max_chars 必须是整数"
+    if not (100 <= max_chars <= 8000):
+        return None, "max_chars 必须在 100..8000 之间"
+
+    if not wxid and chat:
+        wxid = _resolve_wxid_safe(chat)
+    target = wxid or chat
+    ck = _chat_kind(target)
+    if at_list and ck != "group":
+        return None, "at_list 仅支持群聊会话（...@chatroom）"
+
+    return {
+        "chat": chat or wxid,
+        "wxid": wxid,
+        "target": target,
+        "chat_kind": ck,
+        "text": text,
+        "via": via,
+        "dry": bool(b.get("dry")),
+        "action": int(b.get("action", 0) or 0),
+        "switch_chat": bool(b.get("switch_chat", via != "core")),
+        "client_request_id": client_req_id,
+        "at_list": at_list,
+        "reply_ctx": reply_ctx,
+        "quote_mode": quote_mode,
+        "quote_fallback": quote_fallback,
+        "quote_content": quote_content,
+        "split_long": split_long,
+        "max_chars": max_chars,
+    }, ""
+
+
+def _send_fingerprint(spec: dict) -> str:
+    canonical = json.dumps({
+        "target": spec["target"],
+        "text": spec["text"],
+        "via": spec["via"],
+        "dry": spec["dry"],
+        "at_list": spec["at_list"],
+        "reply_to": spec["reply_ctx"],
+        "quote_mode": spec["quote_mode"],
+        "quote_fallback": spec["quote_fallback"],
+        "split_long": spec["split_long"],
+        "max_chars": spec["max_chars"],
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _attach_send_meta(out: dict, spec: dict, quote_applied: str | None = None,
+                      deduplicated: bool | None = None) -> dict:
+    if spec.get("wxid") and "wxid" not in out:
+        out["wxid"] = spec["wxid"]
+    out.setdefault("chat_kind", spec["chat_kind"])
+    if "new_msg_id" in out and out["new_msg_id"] is not None:
+        out.setdefault("new_msg_id_str", str(out["new_msg_id"]))
+    if spec.get("at_list"):
+        out.setdefault("at_list", list(spec["at_list"]))
+    if quote_applied is not None:
+        out["quote_applied"] = quote_applied
+    if spec.get("client_request_id"):
+        out["client_request_id"] = spec["client_request_id"]
+        if deduplicated is not None:
+            out["deduplicated"] = bool(deduplicated)
+    return out
+
+
+def _execute_send_one(b: dict) -> tuple[dict, int, int | None]:
+    """执行单条发送（支持幂等去重、可选限流、群 @、引用策略、长文本自动分片）。"""
+    spec, err_msg = _validate_send_request(b)
+    if spec is None:
+        return {"ok": False, "error": err_msg, "error_code": "BAD_REQUEST"}, 400, None
+
+    cid = spec["client_request_id"]
+    fp = _send_fingerprint(spec) if cid else ""
+    if cid:
+        state, cached, cached_code = _IDEMPOTENCY.lookup(cid, fp)
+        if state == "conflict":
+            return {
+                "ok": False,
+                "error": f"client_request_id '{cid}' 已被不同请求内容占用",
+                "error_code": "IDEMPOTENCY_CONFLICT",
+                "client_request_id": cid,
+            }, 409, None
+        if state == "hit" and cached is not None:
+            cached["client_request_id"] = cid
+            cached["deduplicated"] = True
+            return cached, cached_code, None
+
+    reply_ctx = spec["reply_ctx"]
+    quote_applied: str | None = None
+    send_text = spec["text"]
+    appmsg_xml = ""
+    use_rawcgi_quote = False
+    if reply_ctx is not None:
+        appmsg_xml = _build_quote_appmsg_xml(spec["text"], reply_ctx, spec["quote_content"])
+        use_prefix = (spec["quote_mode"] == "prefix") or spec["quote_fallback"]
+        env_quote_cgi = os.environ.get("WXR_ENABLE_QUOTE_CGI", "") in ("1", "true", "yes")
+        use_rawcgi_quote = (spec["quote_mode"] == "rawcgi") or (env_quote_cgi and not use_prefix)
+        if spec["dry"]:
+            quote_applied = "text_prefix" if use_prefix else ("rawcgi" if use_rawcgi_quote else "none")
+            out = {
+                "ok": True,
+                "via": "dry",
+                "quote_ready": True,
+                "appmsg_xml": appmsg_xml,
+            }
+            out = _attach_send_meta(out, spec, quote_applied=quote_applied, deduplicated=False if cid else None)
+            if cid:
+                _IDEMPOTENCY.store(cid, fp, out, 200)
+            return out, 200, None
+        if use_prefix:
+            send_text = _format_quote_prefix(spec["text"], reply_ctx, spec["quote_content"])
+            quote_applied = "text_prefix"
+        elif use_rawcgi_quote:
+            quote_applied = "rawcgi"
+        else:
+            return {
+                "ok": False,
+                "error": "原生引用回复未启用（macOS 4.2.2 sendappmsg 尚未默认开启）；请显式传 quote_fallback:true / quote_mode:'prefix' 或设置 WXR_ENABLE_QUOTE_CGI=1",
+                "error_code": "QUOTE_NOT_ENABLED",
+                "appmsg_xml": appmsg_xml,
+                "quote_applied": "none",
+                "chat_kind": spec["chat_kind"],
+            }, 422, None
+
+    if not spec["dry"] and SEND_MIN_INTERVAL_MS > 0:
+        allowed, rem_s, rem_ms = _RATE_LIMITER.check_and_mark(SEND_MIN_INTERVAL_MS)
+        if not allowed:
+            return {
+                "ok": False,
+                "error": f"rate limited (retry in {rem_ms}ms)",
+                "error_code": "RATE_LIMITED",
+                "retry_after_seconds": rem_s,
+                "retry_after_ms": rem_ms,
+            }, 429, rem_s
+
+    msg_source = _build_at_msgsource(spec["at_list"]) if spec["at_list"] else ""
+    effective_via = "cgi" if (msg_source and spec["via"] == "core") else spec["via"]
+
+    chunks = _chunk_text(send_text, max_chars=spec["max_chars"]) if spec["split_long"] else [send_text]
+    if not chunks:
+        return {"ok": False, "error": "缺 text", "error_code": "BAD_REQUEST"}, 400, None
+
+    if use_rawcgi_quote and not spec["dry"]:
+        target = spec["wxid"] or spec["chat"]
+        req_pb = _pb_str_bytes(1, "") + _pb_str_bytes(2, target) + _pb_str_bytes(4, appmsg_xml)
+        d, err = _agent("rawcgi", 40.0, uri="/cgi-bin/micromsg-bin/sendappmsg", cmdid=222,
+                        req_b64=base64.b64encode(req_pb).decode("ascii"), with_basereq=1, scene=0)
+        if d is None:
+            return {"ok": False, **err, "sock": str(A.sock_path()), "quote_applied": quote_applied}, _http_code(err["code"]), None
+        out = {"ok": True, "via": "rawcgi", **(d or {})}
+        out = _attach_send_meta(out, spec, quote_applied=quote_applied, deduplicated=False if cid else None)
+        if cid:
+            _IDEMPOTENCY.store(cid, fp, out, 200)
+        return out, 200, None
+
+    chunk_results: list[dict] = []
+    last_out: dict = {}
+    for idx, piece in enumerate(chunks):
+        params: dict = {
+            "chat": spec["chat"],
+            "text": piece,
+            "dry": spec["dry"],
+            "action": spec["action"],
+            "switch_chat": spec["switch_chat"],
+            "via": effective_via,
+            "wxid": spec["wxid"] or None,
+        }
+        if idx == 0 and msg_source:
+            params["msg_source"] = msg_source
+        d, err = _agent("send", 40.0, **params)
+        if d is None:
+            fail_out = {"ok": False, **err, "sock": str(A.sock_path())}
+            if len(chunks) > 1:
+                chunk_results.append({"index": idx, "chars": len(piece), "ok": False, "error": err.get("error", "")})
+                fail_out.update({"chunked": True, "chunk_count": len(chunks), "chunks": chunk_results})
+            fail_out = _attach_send_meta(fail_out, spec, quote_applied=quote_applied)
+            return fail_out, _http_code(err["code"]), None
+        cur = {"ok": True, **(d or {})}
+        if not spec["dry"]:
+            cur["receipt"] = _receipt(params["chat"], piece)
+        last_out = cur
+        if len(chunks) > 1:
+            c_entry: dict = {"index": idx, "chars": len(piece), "ok": True}
+            for k in ("via", "msg_id", "new_msg_id", "local_id", "receipt"):
+                if k in cur:
+                    c_entry[k] = cur[k]
+            if "new_msg_id" in cur and cur["new_msg_id"] is not None:
+                c_entry["new_msg_id_str"] = str(cur["new_msg_id"])
+            chunk_results.append(c_entry)
+
+    out = dict(last_out)
+    if len(chunks) > 1:
+        out["chunked"] = True
+        out["chunk_count"] = len(chunks)
+        out["chunks"] = chunk_results
+    out = _attach_send_meta(out, spec, quote_applied=quote_applied, deduplicated=False if cid else None)
+    if cid:
+        _IDEMPOTENCY.store(cid, fp, out, 200)
+    return out, 200, None
+
+
+_MAX_BODY_BYTES = 16 * 1024 * 1024
+_CACHE_LOCK = threading.Lock()
+
+
+def _sanitize_delivery_url(url: str) -> str:
+    """脱敏 Webhook URL（去除 query 与 userinfo，避免 token 落入 recent_deliveries）。"""
+    try:
+        pu = urllib.parse.urlparse((url or "").strip())
+        if not pu.scheme or not pu.netloc:
+            return url
+        host = pu.hostname or ""
+        if pu.port:
+            host = f"{host}:{pu.port}"
+        return urllib.parse.urlunparse((pu.scheme, host, pu.path, "", "", ""))
+    except Exception:                                      # noqa: BLE001
+        return url
+
+
+class _SafeWebhookRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝重定向到非 http(s) 或 link-local/metadata/loopback 地址（防 SSRF）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        import ipaddress
+        pu = urllib.parse.urlparse(newurl or "")
+        if pu.scheme not in ("http", "https") or not pu.hostname:
+            raise urllib.error.HTTPError(newurl, code, "blocked webhook redirect scheme", headers, fp)
+        host = pu.hostname.lower()
+        if host == "localhost":
+            raise urllib.error.HTTPError(newurl, code, "blocked webhook redirect to loopback", headers, fp)
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_loopback or ip.is_link_local:
+                raise urllib.error.HTTPError(newurl, code, "blocked webhook redirect to local/link-local", headers, fp)
+        except ValueError:
+            pass
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_SafeWebhookRedirect())
+
+
+def _is_under_any(p: pathlib.Path, roots: list[pathlib.Path]) -> bool:
+    try:
+        rp = p.expanduser().resolve()
+    except OSError:
+        return False
+    for r in roots:
+        try:
+            if rp.is_relative_to(r.expanduser().resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _validate_media_read_path(mpath: str) -> tuple[bool, str]:
+    from . import config as cfg, media as M
+    roots = [cfg.WECHAT_FILES, M.cache_dir(), cfg.export_dir()]
+    if not _is_under_any(pathlib.Path(mpath), roots):
+        return False, "media path 仅允许微信媒体目录或缓存目录内文件"
+    return True, ""
+
+
+def _validate_media_out_path(out_path: str) -> tuple[bool, str]:
+    from . import media as M
+    if not _is_under_any(pathlib.Path(out_path), [M.cache_dir()]):
+        return False, "out_path 仅允许写入 media_cache 目录内"
+    return True, ""
+
+
+def _qint(qs: dict, name: str, default: int = 0) -> int:
+    raw = qs.get(name)
+    if raw is None or raw == "":
+        return default
+    return int(str(raw).strip())
+
 
 class _WebhookHub:
     """Webhook 配置与异步投递（不依赖本地 SQLite 密钥）。"""
@@ -99,6 +740,8 @@ class _WebhookHub:
         self._urls: list[str] = []
         self._secret: str = ""
         self._self_echo: bool = False
+        self._events: list[str] = ["*"]
+        self._deliveries: collections.deque = collections.deque(maxlen=50)
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wxr-wh")
         self._sent = 0
         self._failed = 0
@@ -107,34 +750,64 @@ class _WebhookHub:
         self._last_error = ""
 
     def configure(self, urls: list[str] | None = None, secret: str | None = None,
-                  self_echo: bool | None = None):
+                  self_echo: bool | None = None, events: list[str] | None = None):
+        clean: list[str] | None = None
+        if urls is not None:
+            clean, bad = _valid_webhook_urls(urls)
+            if bad:
+                raise ValueError(bad)
+        clean_events: list[str] | None = None
+        if events is not None:
+            clean_events, bad_ev = _normalize_webhook_events(events)
+            if bad_ev:
+                raise ValueError(bad_ev)
         with self._lock:
-            if urls is not None:
-                clean = []
-                for u in urls:
-                    s = (u or "").strip()
-                    if s and s not in clean:
-                        clean.append(s)
+            if clean is not None:
                 self._urls = clean
             if secret is not None:
                 self._secret = secret
             if self_echo is not None:
                 self._self_echo = bool(self_echo)
+            if clean_events is not None:
+                self._events = clean_events
 
     def clear(self):
         with self._lock:
             self._urls = []
             self._secret = ""
+            self._events = ["*"]
 
     def enabled(self) -> bool:
         with self._lock:
             return bool(self._urls)
+
+    @staticmethod
+    def _event_matches(event: dict, filters: list[str]) -> bool:
+        if not filters or "*" in filters:
+            return True
+        cands: set[str] = set()
+        ev_type = str(event.get("type") or "").strip().lower()
+        if ev_type:
+            cands.add(ev_type)
+        if ev_type == "message" and str(event.get("source") or "").strip().lower() == "newsync":
+            cands.add("sync_message")
+        ck = str(event.get("chat_kind") or "").strip().lower()
+        if ck:
+            cands.add(ck)
+        mt = event.get("msg_type")
+        if mt is not None and mt != "":
+            cands.add(f"msg_type:{mt}")
+        kind = str(event.get("kind") or "").strip().lower()
+        if kind:
+            cands.add(kind)
+        return any(f in cands for f in filters)
 
     def snapshot(self) -> dict:
         with self._lock:
             return {
                 "enabled": bool(self._urls),
                 "urls": list(self._urls),
+                "events": list(self._events),
                 "has_secret": bool(self._secret),
                 "self_echo": self._self_echo,
                 "stats": {
@@ -144,6 +817,7 @@ class _WebhookHub:
                     "last_status": self._last_status,
                     "last_error": self._last_error,
                 },
+                "recent_deliveries": list(self._deliveries),
             }
 
     def dispatch(self, event: dict):
@@ -152,28 +826,74 @@ class _WebhookHub:
                 return
             if event.get("mine") and not self._self_echo:
                 return
+            if not self._event_matches(event, self._events):
+                return
             urls = list(self._urls)
             secret = self._secret
         payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+        ev_name = str(event.get("type") or "message")
+        ev_seq = int(event.get("seq") or 0)
         for u in urls:
-            self._pool.submit(self._post_one, u, payload, secret)
+            self._pool.submit(self._post_one, u, payload, secret, ev_name, ev_seq)
 
-    def _post_one(self, url: str, payload: bytes, secret: str, event_name: str = "message"):
+    def shutdown(self):
+        self._pool.shutdown(wait=False)
+
+    def _post_one(self, url: str, payload: bytes, secret: str,
+                  event_name: str = "message", event_seq: int = 0):
+        t0 = time.monotonic()
+        delivery_id = f"dlv-{uuid.uuid4().hex[:12]}"
+        ts_ms = int(time.time() * 1000)
+        ts_s = ts_ms // 1000
+        safe_url = _sanitize_delivery_url(url)
+        pu = urllib.parse.urlparse((url or "").strip())
+        if pu.scheme not in ("http", "https") or not pu.netloc:
+            err = "invalid webhook url scheme"
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            with self._lock:
+                self._last_ts = ts_s
+                self._last_status = None
+                self._last_error = err
+                self._failed += 1
+                self._deliveries.appendleft({
+                    "delivery_id": delivery_id,
+                    "ts": ts_s,
+                    "url": safe_url,
+                    "event": event_name,
+                    "seq": int(event_seq or 0),
+                    "ok": False,
+                    "status": None,
+                    "error": err,
+                    "attempts": 0,
+                    "elapsed_ms": elapsed_ms,
+                })
+            return {"url": safe_url, "ok": False, "status": None, "error": err,
+                    "delivery_id": delivery_id}
         headers = {
             "Content-Type": "application/json; charset=utf-8",
             "User-Agent": "wxr-sendapi/1",
             "X-WXR-Event": event_name,
+            "X-WXR-Delivery": delivery_id,
+            "X-WXR-Timestamp": str(ts_s),
+            "X-WXR-Timestamp-Ms": str(ts_ms),
         }
         if secret:
-            sig = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-            headers["X-WXR-Signature"] = f"sha256={sig}"
+            sec_b = secret.encode("utf-8")
+            sig_v1 = hmac.new(sec_b, payload, hashlib.sha256).hexdigest()
+            headers["X-WXR-Signature"] = f"sha256={sig_v1}"
+            sig_v2_input = f"{ts_ms}.{delivery_id}.".encode("utf-8") + payload
+            sig_v2 = hmac.new(sec_b, sig_v2_input, hashlib.sha256).hexdigest()
+            headers["X-WXR-Signature-Version"] = "v2"
+            headers["X-WXR-Signature-V2"] = f"sha256={sig_v2}"
         last_status: int | None = None
         last_err = ""
         ok = False
+        attempts = 0
         for attempt in range(2):
+            attempts = attempt + 1
             req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                with _WEBHOOK_OPENER.open(req, timeout=8.0) as resp:
                     last_status = int(resp.status)
                     resp.read()
                 if 200 <= last_status < 300:
@@ -184,12 +904,17 @@ class _WebhookHub:
             except urllib.error.HTTPError as e:
                 last_status = int(e.code)
                 last_err = f"HTTP {e.code}"
+                try:
+                    e.close()
+                except Exception:                          # noqa: BLE001
+                    pass
                 if 400 <= e.code < 500:
                     break
             except Exception as e:                      # noqa: BLE001
                 last_err = f"{type(e).__name__}: {e}"
             if attempt == 0:
                 time.sleep(0.3)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
         with self._lock:
             self._last_ts = int(time.time())
             self._last_status = last_status
@@ -198,7 +923,20 @@ class _WebhookHub:
                 self._sent += 1
             else:
                 self._failed += 1
-        return {"url": url, "ok": ok, "status": last_status, "error": last_err}
+            self._deliveries.appendleft({
+                "delivery_id": delivery_id,
+                "ts": self._last_ts,
+                "url": safe_url,
+                "event": event_name,
+                "seq": int(event_seq or 0),
+                "ok": ok,
+                "status": last_status,
+                "error": last_err,
+                "attempts": attempts,
+                "elapsed_ms": elapsed_ms,
+            })
+        return {"url": safe_url, "ok": ok, "status": last_status, "error": last_err,
+                "delivery_id": delivery_id}
 
     def send_test(self, urls_override: list[str] | None = None,
                   secret_override: str | None = None) -> list[dict]:
@@ -215,7 +953,7 @@ class _WebhookHub:
         results = []
         for u in urls:
             t0 = time.monotonic()
-            r = self._post_one(u, payload, secret, event_name="test")
+            r = self._post_one(u, payload, secret, event_name="test", event_seq=0)
             r["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
             results.append(r)
         return results
@@ -227,9 +965,10 @@ _WEBHOOK = _WebhookHub()
 class _RealtimeSyncHub:
     """免 SQLite 实时消息总线：通过 agent sync_poll 唤醒，广播给 SSE 与 Webhook。"""
 
-    def __init__(self):
+    def __init__(self, history_size: int = 512):
         self._lock = threading.Lock()
         self._subs: set[queue.Queue] = set()
+        self._history: collections.deque = collections.deque(maxlen=history_size)
         self._thread: threading.Thread | None = None
         self._running = False
         self._seq = 0
@@ -260,12 +999,35 @@ class _RealtimeSyncHub:
         with self._lock:
             self._subs.discard(q)
 
+    def _record_event(self, ev: dict) -> list[queue.Queue]:
+        with self._lock:
+            self._history.append(ev)
+            ev_seq = int(ev.get("seq") or 0)
+            if ev_seq > self._seq:
+                self._seq = ev_seq
+            return list(self._subs)
+
+    def history_since(self, after_seq: int, limit: int = 512) -> tuple[list[dict], bool, int]:
+        """返回 (events_with_seq_gt_after, has_gap, earliest_seq)。"""
+        with self._lock:
+            if not self._history:
+                return [], False, 0
+            earliest = int(self._history[0].get("seq") or 0)
+            has_gap = bool(after_seq > 0 and earliest > 0 and after_seq < earliest - 1)
+            matched = [ev for ev in self._history if int(ev.get("seq") or 0) > after_seq]
+            if limit > 0 and len(matched) > limit:
+                matched = matched[:limit]
+            return matched, has_gap, earliest
+
     def status(self) -> dict:
         with self._lock:
+            earliest = int(self._history[0].get("seq") or 0) if self._history else 0
             return {
                 "running": bool(self._running and self._thread and self._thread.is_alive()),
                 "hooked": self._hooked,
                 "seq": self._seq,
+                "buffered": len(self._history),
+                "earliest_seq": earliest,
                 "subscribers": len(self._subs),
                 "self_wxid": self._self_wxid,
                 "last_error": self._last_error,
@@ -301,22 +1063,29 @@ class _RealtimeSyncHub:
         else:
             chat = from_u or to_u
         mt = int(raw.get("msg_type") or 0)
+        ts = int(raw.get("create_time") or 0)
+        msg_id = int(raw.get("msg_id") or 0)
+        new_msg_id = int(raw.get("new_msg_id") or 0)
+        msg_seq = int(raw.get("msg_seq") or 0)
+        raw_content = raw.get("raw_content") or ""
         push = raw.get("push_content") or ""
         chat_name = _lookup_display_name(chat)
         sender_name = _lookup_display_name(sender)
         if not sender_name and ": " in push and not mine:
             sender_name = push.split(": ", 1)[0].strip()
-        return {
+        ck = _chat_kind(chat)
+        ev = {
             "type": "message",
             "source": "newsync",
             "seq": int(raw.get("seq") or 0),
-            "msg_id": int(raw.get("msg_id") or 0),
-            "new_msg_id": int(raw.get("new_msg_id") or 0),
-            "msg_seq": int(raw.get("msg_seq") or 0),
-            "ts": int(raw.get("create_time") or 0),
+            "msg_id": msg_id,
+            "new_msg_id": new_msg_id,
+            "msg_seq": msg_seq,
+            "ts": ts,
             "msg_type": mt,
             "kind": _MSG_KIND.get(mt, f"type{mt}"),
             "chat": chat,
+            "chat_kind": ck,
             "chat_name": chat_name,
             "from_user": from_u,
             "to_user": to_u,
@@ -324,9 +1093,25 @@ class _RealtimeSyncHub:
             "sender_name": sender_name,
             "mine": mine,
             "text": raw.get("text") or "",
-            "raw_content": raw.get("raw_content") or "",
+            "raw_content": raw_content,
             "push_content": push,
+            "reply_context": {
+                "chat": chat,
+                "chat_kind": ck,
+                "msg_id": msg_id,
+                "new_msg_id": str(new_msg_id),
+                "msg_seq": msg_seq,
+                "msg_type": mt,
+                "create_time": ts,
+                "from_user": from_u,
+                "sender": sender,
+                "sender_name": sender_name,
+            },
         }
+        meta = _extract_event_meta(mt, raw_content)
+        if meta:
+            ev["event_meta"] = meta
+        return ev
 
     def _loop(self):
         while True:
@@ -364,8 +1149,7 @@ class _RealtimeSyncHub:
                     self._resolve_self_wxid()
                 for raw in events:
                     ev = self._normalize_event(raw)
-                    with self._lock:
-                        subs = list(self._subs)
+                    subs = self._record_event(ev)
                     for q in subs:
                         try:
                             q.put_nowait(ev)
@@ -730,12 +1514,14 @@ _chats_cache = {"ts": 0.0, "v": []}
 
 
 def _chats(limit: int = 200):
-    """会话列表：core.chat_list 要解析每张消息表，缓存 20s。"""
-    if time.time() - _chats_cache["ts"] < 20 and _chats_cache["v"]:
-        return _chats_cache["v"][:int(limit)]
+    """会话列表：core.chat_list 要解析每张消息表，缓存 20s（线程安全）。"""
+    with _CACHE_LOCK:
+        if time.time() - _chats_cache["ts"] < 20 and _chats_cache["v"]:
+            return _chats_cache["v"][:int(limit)]
     from . import core
     rows = core.chat_list()
-    _chats_cache.update(ts=time.time(), v=rows)
+    with _CACHE_LOCK:
+        _chats_cache.update(ts=time.time(), v=rows)
     return rows[:int(limit)]
 
 
@@ -773,24 +1559,59 @@ class H(BaseHTTPRequestHandler):
         if a and str(a[1]).startswith(("4", "5")):
             print(f"[sendapi] {self.address_string()} {fmt % a}", flush=True)
 
+    def _reset_req_ctx(self):
+        self._req_id = ""
+
+    def _request_id(self) -> str:
+        rid = getattr(self, "_req_id", "")
+        if rid:
+            return rid
+        raw = ""
+        try:
+            raw = (self.headers.get("X-Request-ID") or "").strip() if self.headers else ""
+        except Exception:                                  # noqa: BLE001
+            raw = ""
+        if raw and _REQ_ID_RE.match(raw):
+            rid = raw
+        else:
+            rid = f"req-{uuid.uuid4().hex[:12]}"
+        self._req_id = rid
+        return rid
+
     def end_headers(self):
+        self.send_header("X-Request-ID", self._request_id())
         if CORS_ORIGIN:
             self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-WXR-Token")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-WXR-Token, X-Request-ID, Last-Event-ID")
+            self.send_header("Access-Control-Expose-Headers", "X-Request-ID, Retry-After")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         super().end_headers()
 
     def do_OPTIONS(self):
+        self._reset_req_ctx()
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _json(self, obj, code: int = 200):
-        body = json.dumps(obj, ensure_ascii=False).encode()
+    def _json(self, obj, code: int = 200, retry_after: int | None = None):
+        payload = dict(obj) if isinstance(obj, dict) else obj
+        ra = retry_after
+        if isinstance(payload, dict):
+            payload.setdefault("request_id", self._request_id())
+            if payload.get("ok") is False:
+                ac = payload.get("code") if isinstance(payload.get("code"), int) else None
+                payload.setdefault("error_code", _error_code(code, ac))
+                if ra is None and code == 503:
+                    ra = 2
+            if ra is not None and ra > 0:
+                payload.setdefault("retry_after_seconds", int(ra))
+        body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if ra is not None and ra > 0:
+            self.send_header("Retry-After", str(int(ra)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -848,13 +1669,23 @@ class H(BaseHTTPRequestHandler):
     def _authed(self, qs) -> bool:
         if not TOKEN:
             return True
-        if qs.get("token") == TOKEN:
+        cand_q = qs.get("token")
+        if isinstance(cand_q, str) and hmac.compare_digest(cand_q, TOKEN):
             return True
-        return self.headers.get("X-WXR-Token") == TOKEN
+        cand_h = self.headers.get("X-WXR-Token")
+        return isinstance(cand_h, str) and hmac.compare_digest(cand_h, TOKEN)
 
     def _body(self) -> dict:
-        n = int(self.headers.get("Content-Length") or 0)
-        if not n:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None or raw_cl == "":
+            return {}
+        try:
+            n = int(raw_cl)
+        except ValueError:
+            return {"_bad": f"invalid Content-Length: {raw_cl}"}
+        if n < 0 or n > _MAX_BODY_BYTES:
+            return {"_bad": f"Content-Length out of range: {n}"}
+        if n == 0:
             return {}
         raw = self.rfile.read(n)
         try:
@@ -870,6 +1701,7 @@ class H(BaseHTTPRequestHandler):
 
     # ── GET ──────────────────────────────────────────────────
     def do_GET(self):
+        self._reset_req_ctx()
         try:
             self._get()
         except (BrokenPipeError, ConnectionResetError):
@@ -1047,6 +1879,10 @@ class H(BaseHTTPRequestHandler):
             svr_id = qs.get("svr_id", "").strip()
             if not mpath and not md5 and not svr_id:
                 return self._json({"ok": False, "error": "缺 path / md5 / svr_id"}, 400)
+            if mpath:
+                ok_p, p_err = _validate_media_read_path(mpath)
+                if not ok_p:
+                    return self._json({"ok": False, "error": p_err}, 403)
             try:
                 if svr_id:
                     out_bytes, meta = M.decode_voice_by_id(svr_id=int(svr_id), write_output=False)
@@ -1077,6 +1913,7 @@ class H(BaseHTTPRequestHandler):
         return self._json({"ok": False, "error": "无此接口"}, 404)
 
     def do_DELETE(self):
+        self._reset_req_ctx()
         try:
             path, qs = self._qs()
             if not self._authed(qs):
@@ -1146,11 +1983,18 @@ class H(BaseHTTPRequestHandler):
                 pass
 
     def _sse_sync(self, qs, hook_info=None):
-        """免 SQLite 实时消息流：直接接收 wxagent newsync hook 推送。"""
+        """免 SQLite 实时消息流：直接接收 wxagent newsync hook 推送，支持断点续传。"""
         chat_filter = (qs.get("chat") or "").strip()
         if chat_filter:
             chat_filter = _maybe_wxid(chat_filter)
         limit_s = float(qs.get("seconds", 600))
+        after_raw = qs.get("after_seq")
+        if after_raw is None or after_raw == "":
+            after_raw = self.headers.get("Last-Event-ID") if self.headers else ""
+        try:
+            after_seq = max(0, int(str(after_raw).strip())) if str(after_raw or "").strip() else 0
+        except ValueError:
+            after_seq = 0
         if hook_info is None:
             if not A.available():
                 return self._json({"ok": False, "code": 7,
@@ -1161,6 +2005,18 @@ class H(BaseHTTPRequestHandler):
         else:
             d = hook_info
         sub_q = _SYNC_HUB.subscribe()
+        replay: list[dict] = []
+        has_gap = False
+        earliest_seq = 0
+        if after_seq > 0:
+            raw_replay, has_gap, earliest_seq = _SYNC_HUB.history_since(after_seq, limit=512)
+            for ev in raw_replay:
+                if chat_filter and chat_filter not in (ev.get("chat"), ev.get("from_user"), ev.get("to_user")):
+                    continue
+                replay.append(ev)
+        else:
+            _, _, earliest_seq = _SYNC_HUB.history_since(0, limit=1)
+        replayed_seqs: set[int] = set()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -1170,13 +2026,33 @@ class H(BaseHTTPRequestHandler):
         t0 = time.time()
         last_ka = t0
         try:
-            self._ev({"type": "hello", "mode": "newsync",
-                      "hooked": bool((d or {}).get("hooked")),
-                      "seq": int((d or {}).get("seq") or 0),
-                      "chat": chat_filter})
+            self._ev({
+                "type": "hello",
+                "mode": "newsync",
+                "hooked": bool((d or {}).get("hooked")),
+                "seq": int((d or {}).get("seq") or 0),
+                "chat": chat_filter,
+                "after_seq": after_seq,
+                "resumed": bool(after_seq > 0 and not has_gap),
+                "gap": has_gap,
+                "earliest_seq": earliest_seq,
+                "replayed": len(replay),
+            })
+            for ev in replay:
+                ev_seq = int(ev.get("seq") or 0)
+                if ev_seq > 0:
+                    replayed_seqs.add(ev_seq)
+                self._ev(ev)
+                last_ka = time.time()
             while time.time() - t0 < limit_s:
                 try:
                     ev = sub_q.get(timeout=1.0)
+                    ev_seq = int(ev.get("seq") or 0)
+                    if after_seq > 0 and 0 < ev_seq <= after_seq:
+                        continue
+                    if ev_seq in replayed_seqs:
+                        replayed_seqs.discard(ev_seq)
+                        continue
                     if chat_filter:
                         if chat_filter not in (ev.get("chat"), ev.get("from_user"), ev.get("to_user")):
                             continue
@@ -1279,12 +2155,20 @@ class H(BaseHTTPRequestHandler):
             except Exception:                        # noqa: BLE001
                 pass
 
-    def _ev(self, obj):
+    def _ev(self, obj, event_id=None):
+        eid = event_id
+        if eid is None and isinstance(obj, dict) and obj.get("type") == "message":
+            seq = obj.get("seq")
+            if isinstance(seq, int) and seq > 0:
+                eid = seq
+        if eid is not None:
+            self.wfile.write(f"id: {eid}\n".encode("utf-8"))
         self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
         self.wfile.flush()
 
     # ── POST ─────────────────────────────────────────────────
     def do_POST(self):
+        self._reset_req_ctx()
         try:
             self._post()
         except (BrokenPipeError, ConnectionResetError):
@@ -1300,31 +2184,72 @@ class H(BaseHTTPRequestHandler):
         if "_bad" in b:
             return self._json({"ok": False, "error": "body 不是 JSON", "raw": b["_bad"]}, 400)
 
-        if path in ("/api/send", "/api/ping"):
-            op = "ping" if path == "/api/ping" else "send"
-            params = {}
-            if op == "send":
-                chat, text = (b.get("chat") or "").strip(), b.get("text") or ""
-                wxid = (b.get("wxid") or "").strip()
-                via = (b.get("via") or "core").strip()
-                if via not in ("core", "cgi", "auto", "slot", "key"):
-                    return self._json({"ok": False, "error": f"不支持的 via: {via}"}, 400)
-                if not (chat or wxid) or not text:
-                    return self._json({"ok": False, "error": "缺 chat/wxid 或 text"}, 400)
-                if not wxid and chat:
-                    wxid = _resolve_wxid_safe(chat)
-                params = {"chat": chat or wxid, "text": text,
-                          "dry": bool(b.get("dry")), "action": int(b.get("action", 0)),
-                          "switch_chat": bool(b.get("switch_chat", via != "core")),
-                          "via": via, "wxid": wxid or None}
-            d, err = _agent(op, 40.0 if op == "send" else 5.0, **params)
+        if path == "/api/ping":
+            d, err = _agent("ping", 5.0)
             if d is None:
                 return self._json({"ok": False, **err, "sock": str(A.sock_path())},
                                   _http_code(err["code"]))
-            out = {"ok": True, **(d or {})}
-            if op == "send" and not params["dry"]:
-                out["receipt"] = _receipt(params["chat"], params["text"])
-            return self._json(out)
+            out = {**(d or {})}
+            out["ok"] = bool(out.get("ok", True))
+            return self._json(out, 200 if out["ok"] else 502)
+        if path == "/api/send":
+            out, code, ra = _execute_send_one(b)
+            return self._json(out, code, retry_after=ra)
+        if path == "/api/send/batch":
+            items = b.get("items")
+            if not isinstance(items, list) or not items:
+                return self._json({"ok": False, "error": "items 必须为非空数组"}, 400)
+            try:
+                max_items = int(b.get("max_items") or 20)
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "max_items 必须是整数"}, 400)
+            max_items = max(1, min(50, max_items))
+            if len(items) > max_items:
+                return self._json({"ok": False, "error": f"items 数量超过上限 {max_items}"}, 400)
+            try:
+                delay_ms = int(b.get("delay_ms") or 0)
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "delay_ms 必须是整数"}, 400)
+            if not (0 <= delay_ms <= 5000):
+                return self._json({"ok": False, "error": "delay_ms 必须在 0..5000 之间"}, 400)
+            stop_on_error = bool(b.get("stop_on_error", False))
+            batch_defaults = {}
+            for dk in ("via", "dry", "split_long", "max_chars", "quote_fallback", "quote_mode"):
+                if dk in b:
+                    batch_defaults[dk] = b[dk]
+            # 全批预校验：任一项非法则整批拒绝且零发送
+            merged_items: list[dict] = []
+            for idx, raw_item in enumerate(items):
+                if not isinstance(raw_item, dict):
+                    return self._json({"ok": False, "error": f"items[{idx}] 必须是对象", "invalid_index": idx}, 400)
+                merged = dict(batch_defaults)
+                merged.update(raw_item)
+                spec, verr = _validate_send_request(merged)
+                if spec is None:
+                    return self._json({"ok": False, "error": f"items[{idx}]: {verr}", "invalid_index": idx}, 400)
+                merged_items.append(merged)
+            results: list[dict] = []
+            succeeded = 0
+            failed = 0
+            for idx, merged in enumerate(merged_items):
+                if idx > 0 and delay_ms > 0 and not merged.get("dry"):
+                    time.sleep(delay_ms / 1000.0)
+                out, code, _ra = _execute_send_one(merged)
+                item_res = {"index": idx, **out}
+                results.append(item_res)
+                if code < 400 and out.get("ok"):
+                    succeeded += 1
+                else:
+                    failed += 1
+                    if stop_on_error:
+                        break
+            return self._json({
+                "ok": failed == 0,
+                "total": len(merged_items),
+                "succeeded": succeeded,
+                "failed": failed,
+                "items": results,
+            })
         body = b
         if path == "/api/friends":
             data, err = _fetch_friends_via_cgi(
@@ -1379,20 +2304,6 @@ class H(BaseHTTPRequestHandler):
             if "scene" in body:
                 kw["scene"] = int(body["scene"])
             return self._call_agent("revoke", **kw)
-        if path == "/api/friends":
-            data, err = _fetch_friends_via_cgi(
-                seq_wx=int(qs.get("seq_wx") or 0),
-                seq_cr=int(qs.get("seq_cr") or 0),
-                max_pages=int(qs.get("max_pages") or 25),
-                detail=qs.get("detail", "1") not in ("0", "false", "no"),
-                kind=(qs.get("kind") or "all").strip(),
-                q=qs.get("q") or "",
-                limit=int(qs.get("limit") or 50),
-                refresh=qs.get("refresh", "0") in ("1", "true", "yes"),
-            )
-            if err:
-                return self._json({"ok": False, **err}, _http_code(err["code"]))
-            return self._json({"ok": True, **data})
         if path == "/api/contacts/search":
             q = body.get("query") or body.get("q") or body.get("wxid") or ""
             if not q:
@@ -1585,7 +2496,18 @@ class H(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": bad}, 400)
             secret = body.get("secret") if "secret" in body else None
             self_echo = bool(body["self_echo"]) if "self_echo" in body else None
-            _WEBHOOK.configure(urls=clean_urls, secret=secret, self_echo=self_echo)
+            clean_events = None
+            raw_events = None
+            for ek in ("events", "message_types", "messageTypes"):
+                if ek in body:
+                    raw_events = body[ek]
+                    break
+            if raw_events is not None:
+                clean_events, bad_ev = _normalize_webhook_events(raw_events)
+                if bad_ev:
+                    return self._json({"ok": False, "error": bad_ev}, 400)
+            _WEBHOOK.configure(urls=clean_urls, secret=secret, self_echo=self_echo,
+                               events=clean_events)
             if _WEBHOOK.enabled():
                 _SYNC_HUB.ensure_started()
             return self._json({"ok": True, **_WEBHOOK.snapshot(), "sync": _SYNC_HUB.status()})
@@ -1647,6 +2569,10 @@ class H(BaseHTTPRequestHandler):
             b64 = (body.get("data_b64") or "").strip()
             if not mpath and not b64:
                 return self._json({"ok": False, "error": "缺 path 或 data_b64"}, 400)
+            if mpath:
+                ok_p, p_err = _validate_media_read_path(mpath)
+                if not ok_p:
+                    return self._json({"ok": False, "error": p_err}, 403)
             try:
                 if mpath:
                     return self._json({"ok": True, **M.inspect_file(mpath)})
@@ -1689,6 +2615,14 @@ class H(BaseHTTPRequestHandler):
                 aes_k = body.get("aes_key")
                 write_out = body.get("write_output")
                 out_path = body.get("out_path") or None
+                if mpath:
+                    ok_p, p_err = _validate_media_read_path(mpath)
+                    if not ok_p:
+                        return self._json({"ok": False, "error": p_err}, 403)
+                if out_path:
+                    ok_o, o_err = _validate_media_out_path(str(out_path))
+                    if not ok_o:
+                        return self._json({"ok": False, "error": o_err}, 403)
                 if svr_id is not None:
                     if write_out is None:
                         write_out = True
@@ -1742,9 +2676,10 @@ class H(BaseHTTPRequestHandler):
 
 
 def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="",
-          webhook_self_echo=False, cors="", ui_path=""):
-    global TOKEN, CORS_ORIGIN, UI
+          webhook_self_echo=False, cors="", ui_path="", send_interval_ms=0):
+    global TOKEN, CORS_ORIGIN, UI, SEND_MIN_INTERVAL_MS
     TOKEN = token or os.environ.get("WXR_TOKEN", "")
+    SEND_MIN_INTERVAL_MS = max(0, int(send_interval_ms or os.environ.get("WXR_SEND_MIN_INTERVAL_MS") or 0))
     cors_val = cors or os.environ.get("WXR_CORS_ORIGIN", "")
     if not cors_val and os.environ.get("WXR_CORS", "") in ("1", "true", "yes"):
         cors_val = "*"
@@ -1778,6 +2713,7 @@ def serve(host="127.0.0.1", port=8779, token="", webhook="", webhook_secret="",
         pass
     finally:
         _SYNC_HUB.stop()
+        _WEBHOOK.shutdown()
         srv.server_close()
 
 
@@ -1791,8 +2727,10 @@ def main(argv=None):
     p.add_argument("--webhook-self-echo", action="store_true", help="也推送自己发出的消息")
     p.add_argument("--cors", nargs="?", const="*", default="", help="启用 CORS（默认 *，方便独立前端跨端口联调）")
     p.add_argument("--ui", default="", help="覆盖控制台 HTML 路径（也可用 WXR_SENDAPI_UI）")
+    p.add_argument("--send-interval-ms", type=int, default=int(os.environ.get("WXR_SEND_MIN_INTERVAL_MS") or 0),
+                   help="可选发送防刷最小间隔毫秒（0=关闭，超频返回 429）")
     a = p.parse_args(argv)
-    serve(a.host, a.port, a.token, a.webhook, a.webhook_secret, a.webhook_self_echo, a.cors, a.ui)
+    serve(a.host, a.port, a.token, a.webhook, a.webhook_secret, a.webhook_self_echo, a.cors, a.ui, a.send_interval_ms)
 
 
 if __name__ == "__main__":

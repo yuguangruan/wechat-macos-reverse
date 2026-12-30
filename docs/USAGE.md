@@ -1,106 +1,186 @@
 # 使用说明
 
-假设你在自己的 Mac 上，微信 4.1/4.2 已登录，想把这些记录变成能查、能导、能总结的数据。
+假设你在自己的 Apple Silicon Mac 上安装了微信 `4.2.x`，想把它变成可查询、可导出、可收发、可编程调度的本地数据与协议工具。
 
-> 全程只读。所有查询跑在 APFS 克隆出来的副本上，不写微信目录、不碰运行中的文件句柄。
-> 你的数据只在这台机器上，唯一会读到聊天内容的「外部」是你自己配的模型。
+> 读侧全程只读：所有查询跑在 APFS `cp -c` 克隆出来的副本上，不写微信目录、不碰运行中的文件句柄。
+> 你的数据只在这台机器上，唯一会读到聊天内容的「外部」是你自己配的模型或你主动配置的 Webhook 接收端。
 
 ---
 
-## 第零步：装好命令
+## 推荐路径：一键引导 + 体检
+
+仓库已经把构建、静态校验、制作副本、启动注入、抓钥与初始化收进了 `tools/setup-all.sh`（macOS Bash 3.2 兼容，不会打印原始密钥，也不会触碰企业微信进程）：
 
 ```bash
-make tools          # 编译 build/wxq / wxdec / wxhook.dylib
-./wxr --help        # 免安装启动器；相当于 PYTHONPATH=src python3 -m wxr.cli
+# 模式 A（免密钥）：只要发消息 / 实时收消息 / Webhook / 协议 API / MCP
+make setup-keyless          # 等价于 bash tools/setup-all.sh --mode keyless
+
+# 模式 B（全量）：包含模式 A + 抓 32 字节主密钥 + 自动匹配账号 + @stdin 写入配置
+# 需要先安装：brew install sqlcipher openssl@3
+make setup                  # 等价于 bash tools/setup-all.sh --mode full
+# 可用 ./wxr setup（支持 --mode keyless|full / --check-only / --clean-log）
+./wxr setup --mode full --clean-log
+
+# 查看引导脚本选项
+bash tools/setup-all.sh --help
+
+# 随时体检（alias: ./wxr status / make doctor / ./wxr setup --check-only）
+./wxr doctor
 ```
 
-下面所有 `wxr ...` 都可以直接换成 `./wxr ...`。想装成全局命令：`python3 -m pip install -e .`
+脚本弹出 `WeChat-wxr.app` 窗口后，只需点击【登录】或【扫码登录】即可：
+- `keyless` 模式会自动等待 `./wxr agent ping` 与 `./wxr agent resolve` 就绪；
+- `full` 模式会额外等待 `rounds=256000` 主密钥写入 `${TMPDIR}wxkeys.log`，用 `wxq <db> @stdin` 验证匹配账号目录，经 `./wxr init --account <账号> --key @stdin` 写入 `0600` 配置，最后自动跑 `./wxr doctor` 与「文件传输助手」自检。
+
+可选：`python3 -m pip install -e .` 装成全局 `wxr` 命令；不装也完全不影响，下面所有 `wxr ...` 都可以直接用 `./wxr ...`。
 
 ---
 
-## 第一步：拿到你账号的主密钥（只要一次）
+## 手动分步流程（排查 / 进阶用）
 
-微信用 SQLCipher 加密每个库，**每个账号一把 32 字节主密钥**，账号内所有库共用。密钥不落盘，只在运行时存在，所以得从进程里抓。
+### 1. 编译工具与静态自校验
 
 ```bash
-# 1) 检查前提
-csrutil status                      # 必须是 disabled
+# 仅模式 A（只需 Xcode CLT）
+make agent && make probe
+
+# 模式 B（需先 brew install sqlcipher openssl@3）
+make tools && make probe
+```
+
+`Makefile` 已将 `wxhook.dylib` 编为 `arm64 + arm64e` 通用库，`wxagent.dylib` 编为与 `wechat.dylib` 一致的 `arm64`。
+
+### 2. 制作重签副本（不改官方 `/Applications/WeChat.app`）
+
+```bash
+make agent-install          # 默认复制到 ~/Applications/WeChat-wxr.app（使用 tools/wxagent.entitlements）
+```
+
+> 若手动编写 entitlements plist，可参考 [`entitlements.wx.plist.example`](entitlements.wx.plist.example)，重签前先用 `plutil -lint <plist>` 确认 XML 合法，避免 `AMFIUnserializeXML` 错误。
+
+### 3A. 仅免密钥模式启动
+
+```bash
+# 先 ⌘Q 完全退出官方微信（不影响企业微信）
+make agent-run
+./wxr agent ping
+./wxr agent resolve
+```
+
+### 3B. 手动抓取账号主密钥（模式 B，每账号一次）
+
+微信用 SQLCipher 加密每个库，**每个账号一把 32 字节主密钥**，账号内所有库共用。密钥不落盘，只在运行时存在，需要从进程里截获：
+
+```bash
+# 1) 检查前提（如走调试/内存附加路线，SIP 需 disabled；副本 + DYLD 注入按环境实测）
+csrutil status
 codesign -dv /Applications/WeChat.app 2>&1 | grep -E "Authority|flags"
 
-# 2) 编译抓钥 dylib（必须 arm64e）
-cc -O2 -arch arm64e -dynamiclib -o build/wxhook.dylib tools/wxhook_dylib.c -framework CoreFoundation
-codesign -f -s - build/wxhook.dylib
+# 2) 同时注入 wxhook.dylib 与 wxagent.dylib 启动副本并登录
+DYLD_INSERT_LIBRARIES="$PWD/build/wxhook.dylib:$PWD/build/wxagent.dylib" \
+  "$HOME/Applications/WeChat-wxr.app/Contents/MacOS/WeChat" --wxr-agent >/tmp/wechat-wxr.log 2>&1 &
 
-# 3) 复制一份微信，加两个 entitlement 后重签
-cp -cR /Applications/WeChat.app build/WeChatHook.app
-codesign -f -s - --entitlements docs/entitlements.wx.plist.example \
-  build/WeChatHook.app/Contents/MacOS/WeChat
-
-# 4) 带着 dylib 启动副本，登录你的账号
-osascript -e 'quit app "WeChat"'
-DYLD_INSERT_LIBRARIES=$PWD/build/wxhook.dylib \
-  build/WeChatHook.app/Contents/MacOS/WeChat > /tmp/wxhook.log 2>&1 &
-
-# 5) 登录后从日志里取 rounds=256000 的那把 key
-grep 'rounds=256000' /tmp/wxhook.log | head
+# 3) 登录后从 ${TMPDIR}wxkeys.log（注意不是固定 /tmp/wxkeys.log，权限 0600）提取 rounds=256000
+grep -A 2 'rounds=256000' "${TMPDIR:-/tmp/}wxkeys.log" | head
 ```
 
-拿到形如 `pw=<64位十六进制>` 的那串，记成 `KEY`。用 `wxq` 验证一下：
+拿到 `pw=<64 位十六进制>` 的那串，记成 `KEY`。**推荐通过 `@stdin` 或 `@env` 传入**，避免密钥出现在 `ps` 参数与 shell 历史里：
 
 ```bash
+# 方式一（推荐）：自动读取 ${TMPDIR}wxkeys.log、自动匹配账号并先验证后写入 0600 配置
+# 加 --clean-log 可在成功后自动删除 wxkeys.log
+./wxr init --from-wxkeys --clean-log
+
+# 方式二：通过 @stdin 手动传密钥（省略 --account 时自动调用 wx.detect_account 匹配账号）
 DB="$HOME/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<账号>/db_storage/session/session.db"
-./build/wxq "$DB" "$KEY" "select count(*) from sqlite_master"   # 出数字就成了
+
+# 验证密钥（输出数字即成功）
+printf '%s\n' "$KEY" | ./build/wxq "$DB" @stdin "select count(*) from sqlite_master"
+# 也支持 @env（从 WXR_DB_KEY 读取，- 为 @env 别名）：
+# WXR_DB_KEY="$KEY" ./build/wxq "$DB" @env "select count(*) from sqlite_master"
+
+# 写入 ~/.config/wxr/config.json (0600)（先验证 64 位 hex 与可读性，失败不落盘）
+printf '%s\n' "$KEY" | ./wxr init --key @stdin
+unset KEY
+
+# 体检
+./wxr doctor
 ```
 
-> 抓完把副本退出、换回官方 `/Applications/WeChat.app`，别再让改签版跑着。
-> 密钥丢了也不用慌：重走一遍第 4 步即可（密钥本身不变）。
+> `wxdec` 与 `wxsql` 同样支持 `<keyhex|@stdin|@env>`。
+> 如果只打算临时跑一次命令、不想把密钥落盘，直接设置环境变量 `WXR_DB_KEY` 即可。
 
 ---
 
-## 第二步：选一个你用得上场景
+## 常见使用场景
 
-### 场景 A：我就想查「某人上周说了什么」
+### 场景 A：实时收发、Webhook 与 MCP（免密钥可用）
 
 ```bash
-# 收发服务（主入口）：控制台 + HTTP API，发消息不需要账号密钥
-python3 -m wxr.sendapi                   # http://127.0.0.1:8779
-python3 -m wxr.sendapi --port 9000 --token <t>
-curl -s localhost:8779/health
-curl -s -X POST localhost:8779/api/send -H 'Content-Type: application/json' \
-     -d '{"chat":"文件传输助手","text":"hello"}'
-curl -s  'localhost:8779/api/chats'                # 会话列表
-curl -s  'localhost:8779/api/contacts?q=球&kind=group'  # 联系人/群
-curl -s  'localhost:8779/api/messages?chat=汉阳菜鸟群&limit=20'  # chat 可以是备注名/群名/wxid
-curl -s  'localhost:8779/api/messages?chat=汉阳菜鸟群&limit=20&before=55540'  # 翻上一页（next_before 游标）
-curl -s  'localhost:8779/api/search?q=羽毛球&days=7'            # 全文搜索
-curl -sN 'localhost:8779/api/events'               # SSE：全部会话（hello/backfill/activity/message）
-curl -sN 'localhost:8779/api/events?chat=项目群'    # SSE：只看一个会话
+# 收发与协议服务（默认 127.0.0.1:8779，默认关闭 CORS）
+./wxr sendapi
+# 开启 token、指定来源 CORS 与可选防刷最小间隔（超频返回 429）：
+./wxr sendapi --port 8779 --token "<TOKEN>" --cors "http://127.0.0.1:5173" --send-interval-ms 300
+# 开启 Webhook（支持 v1 X-WXR-Signature 与 v2 X-WXR-Signature-V2）：
+./wxr sendapi --webhook "http://127.0.0.1:9000/wechat-hook" --webhook-secret "<SECRET>"
 
-# 发送侧（需要先 make agent-install / agent-run，见 docs/SEND_DESIGN.md §9）
-wxr agent ping                     # agent 在不在、微信版本
-wxr agent status                   # 是否已定位到输入框（object_ready）
-wxr agent tree                     # 会话视图 + 输入框的真实类名
-wxr send --chat 文件传输助手 --text "wxr selftest"
-wxr send --chat 项目群 --text "明天十点" --dry    # 只定位不发
+curl -s http://127.0.0.1:8779/health
+curl -s http://127.0.0.1:8779/api/resolve
+curl -s -X POST http://127.0.0.1:8779/api/send -H 'Content-Type: application/json' \
+  -d '{"chat":"文件传输助手","text":"hello"}'
 
-wxr ask --who "老婆" --days 7
-wxr ask --who "羽毛球" --yesterday --ask "最后定的是几点"
-wxr ask --who "项目群" --by 老王 --from 2026-10-20 --to 2026-11-15
+# 实时 SSE 流（mode=sync 免密钥，支持 after_seq / Last-Event-ID 断点续传，512 条缓冲）
+curl -sN 'http://127.0.0.1:8779/api/events?mode=sync'
+curl -sN -H 'Last-Event-ID: 10' 'http://127.0.0.1:8779/api/events?mode=sync'
+
+# 查看 Webhook 配置、过滤事件与最近 50 条脱敏投递日志
+curl -s http://127.0.0.1:8779/api/webhook
+
+# Agent 直检与发消息
+./wxr agent ping
+./wxr agent resolve
+./wxr agent status
+./wxr agent tree
+./wxr send --chat 文件传输助手 --text "wxr selftest"
+./wxr send --chat 项目群 --text "明天十点" --dry    # 只演练不发
+./wxr send --chat 项目群 --text "请查收" --via cgi --at wxid_example_0001 --idempotency-key req-001
+./wxr send --chat 项目群 --text "超长消息..." --split-long --max-chars 2000
+./wxr send --chat 项目群 --text "收到" --reply-to 1234567890123456789 --quote-prefix
+```
+
+> 完整的 HTTP / SSE / Webhook 与发送优化规格（`X-Request-ID`、`error_code`、`retry_after_seconds`、SSE 续传、Webhook `events` 过滤与 v2 签名、`client_request_id` 幂等、`/api/send/batch`、`split_long`、群 `@` 提及、引用回复、`429` 限流、预解析 `chat_kind` / `reply_context` / `event_meta`）见 [`API.md`](API.md) 与 [`WECHATPADPRO_OPTIMIZATION.md`](WECHATPADPRO_OPTIMIZATION.md)。
+
+### 场景 B：查历史「某人上周说了什么」（需先 `./wxr init`）
+
+```bash
+./wxr chats
+./wxr messages --chat 老婆 --limit 30
+./wxr search -q 羽毛球 --days 7 --limit 20
+./wxr ask --who "老婆" --days 7
+./wxr ask --who "羽毛球" --yesterday --ask "最后定的是几点"
+./wxr ask --who "项目群" --by 老王 --from 2026-10-20 --to 2026-11-15
+
+# 通过 HTTP 查询（同样默认关闭 CORS，可按需加 --token / --cors）
+./wxr web --port 8777
+curl -s 'http://127.0.0.1:8779/api/chats'
+curl -s 'http://127.0.0.1:8779/api/contacts?q=球&kind=group'
+curl -s 'http://127.0.0.1:8779/api/messages?chat=汉阳菜鸟群&limit=20'
+curl -s 'http://127.0.0.1:8779/api/messages?chat=汉阳菜鸟群&limit=20&before=55540'
+curl -s 'http://127.0.0.1:8779/api/search?q=羽毛球&days=7'
 ```
 
 `--who` 支持备注、昵称、群名的模糊匹配，命中多个会列出来让你选。加 `--json` 可以喂给别的脚本。
 
-### 场景 B：我想把全部记录导出来自己分析
+### 场景 C：把全部记录导出来自己分析
 
 ```bash
-wxr init --account <账号> --key "$KEY"    # 只写一次配置
-wxr export                                # 解出 out/<账号>/*.db
-
-wxr html                                  # 生成可离线浏览的网页
+./wxr export                                # 解出 out/<账号>/*.db 并汇总 export/wechat.db
+./wxr html                                  # 生成可离线浏览的网页
 open export/index.html
+./wxr serve 8765                            # 可选：启动带搜索的静态浏览服务
 ```
 
-`export/wechat.db` 里就四张表（`messages` / `chats` / `contacts` / `moments`），随便拿 SQLite 工具查：
+`export/wechat.db` 里有四张表（`messages` / `chats` / `contacts` / `moments`），可以直接用 SQLite 工具查：
 
 ```sql
 select date(ts,'unixepoch','localtime') d, count(*) n
@@ -110,55 +190,52 @@ select chat, text, datetime(ts,'unixepoch','localtime')
 from messages where text like '%合同%' order by ts desc limit 20;
 ```
 
-### 场景 C：我想每天收一份「今天我聊了啥」
+### 场景 D：每天收一份「今天我聊了啥」
 
 ```bash
-wxr digest                                # 今天的日报，打印
-wxr digest --date 2026-11-19              # 昨天
-wxr digest --json                         # 结构化，给 agent 二次加工
-wxr digest --push                         # 顺带推到企业微信群机器人（需 webhook）
+./wxr digest                                # 今天的日报
+./wxr digest --date 2026-11-19              # 指定日期
+./wxr digest --json                         # 结构化，给 agent 二次加工
+./wxr digest --push                         # 顺带推到企业微信群机器人（需 webhook）
 ```
 
 口径是「我参与过」——当天我在这个会话里发过言才算。输出分【群里】【私聊】【还没回】。
 
-想让它自己每天跑：`cron` 或 `openclaw cron add --name wx-digest --cron "0 21 * * *" --tz Asia/Shanghai ...`。
-
-### 场景 D：我想在 DSH 里点开就看
+### 场景 E：在 DSH 里点开就看
 
 ```bash
 node plugins/dsh/setup.mjs --account <账号> --key "$KEY"
 dsh plugin install ./plugins/dsh          # 或用插件管理界面装 tgz
 ```
 
-装完刷新 DSH 页面，左侧栏出现「微信记录」：左栏会话、右栏消息、顶部搜索、发送者过滤、AI 总结抽屉。
+页面自带服务（`127.0.0.1:8778`），端口冲突用 `WX_BROWSER_PORT` 改。
 
-页面自带服务（`127.0.0.1:8778`），不用另开进程；端口冲突用 `WX_BROWSER_PORT` 改。
-
-### 场景 E：我想让 AI 学我说话
+### 场景 F：让 AI 学我说话
 
 ```bash
-wxr persona --viz                     # 统计 + 画像卡 + 可视化页
-# 同一命令一并生成 system_prompt.md
-wxr skill                            # → ~/.cache/wxr/skill.md（当 system prompt 更完整）
+./wxr persona --viz                         # 统计 + 画像卡 + 可视化页
+./wxr skill                                 # → ~/.cache/wxr/skill.md
 ```
-
-`system_prompt.md` 是给通用模型用的；`skill.md` 更结构化，适合 OpenClaw / Claude Code 这类能装 skill 的宿主。
 
 ---
 
-## 常见报错
+## 常见报错与排查
 
-| 报错 | 原因 | 处理 |
+| 报错 / 现象 | 原因 | 处理 |
 |---|---|---|
-| `file is not a database (26)` | key 不对；或对明文库传了 key；或库被微信「工厂化」换钥了 | 换正确的 key；明文库不要传 key；见 `docs/RECOVERY.md` |
-| `prepare rc=26` | 同上 | 同上 |
-| `backup is not supported with encrypted databases` | 用了 `sqlite3_backup_*` | 改用 `ATTACH ... KEY ''` + `sqlcipher_export` |
-| `have 'arm64', need 'arm64e'` | dylib 架构不对 | 编译加 `-arch arm64e` |
-| 日志里没有 `rounds=256000` | dylib 没加载进主进程；或还没登录；或被 helper 进程抢了 | 检查 `hasSuffix:@"/Contents/MacOS/WeChat"` 判定、确认已登录、看 `/tmp/wxhook.log` |
-| 卡片消息全是 `[卡片消息]` | Python 缺 `expat`，XML 解析静默失败 | 用正则解析，或装完整 Python |
+| `AMFIUnserializeXML` | entitlements plist XML 非法或含非法注释（如 `--`） | 默认用 `tools/wxagent.entitlements`；自定义 plist 前先跑 `plutil -lint <plist>` |
+| `have 'arm64', need 'arm64e'` | dylib 架构不匹配 | `make hook` 已编译通用 `arm64 + arm64e` 的 `wxhook.dylib`；`wxagent.dylib` 为 `arm64` |
+| 找不到 `xwechat_files` / `PermissionError` | macOS TCC 未给终端授权 | 系统设置 → 隐私与安全性 → 完全磁盘访问权限，勾选你的终端后重启终端 |
+| 日志里没有 `rounds=256000` | dylib 未注入主进程、未完成登录，或看错了路径 | 检查 `${TMPDIR:-/tmp/}wxkeys.log`（不是固定 `/tmp/wxkeys.log`）与 `/tmp/wechat-wxr.log` |
+| `file is not a database (26)` / `prepare rc=26` | key 不对；对明文库传了 key；或库被 `.factory` 化换钥 | 核对账号与 key；明文库不要传 key；见 [`RECOVERY.md`](RECOVERY.md) |
+| `backup is not supported with encrypted databases` | 用了 `sqlite3_backup_*` | 改用 `ATTACH ... KEY ''` + `sqlcipher_export`（`wxdec` 已实现） |
+| 昵称以 `0x` 开头变成二进制 | 旧版误判十六进制字符串为 BLOB | 已在 `wx.py`（`_maybe_blob` / `_as_str`）与 `core.py` 修复 |
+| `filehelper` 与中文名混用 | `filehelper` 是 `username`，`文件传输助手` 是展示名 | CLI / API 均支持自动解析；程序集成建议用稳定的 `username` |
+| 与企业微信冲突 / 重复实例 | 同时开了官方个人微信与 `WeChat-wxr.app` | `setup-all.sh` 仅停止个人微信，不碰企业微信；手动启动前先 ⌘Q 退出官方微信 |
+| 卡片消息全是 `[卡片消息]` | Python 缺 `expat`，XML 解析静默失败 | `wxr export` 已改用正则解析 |
 | 搜不到 `Msg_xxx` 表 | 公众号会话（`gh_` 开头）没有消息分表 | 正常，跳过 |
 | DSH 页面白屏 | 服务没起来 / 端口被占 | `curl 127.0.0.1:8778/api/health`，或换 `WX_BROWSER_PORT` |
-| 历史记录突然没了 | 微信检测到异常把库 `.factory` 化并换钥 | 见 `docs/RECOVERY.md`，用最近的克隆回填 |
+| 历史记录突然没了 | 微信检测到异常把库 `.factory` 化并换钥 | 见 [`RECOVERY.md`](RECOVERY.md)，立即停微信并保留副本 |
 
 ---
 
@@ -166,8 +243,8 @@ wxr skill                            # → ~/.cache/wxr/skill.md（当 system pr
 
 ```
 ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<账号>/
-├── db_storage/           20 个加密库（message/session/contact/sns/favorite/…）
-├── msg/attach/<md5(会话)>/YYYY-MM/Img/*.dat    图片（加密，未解）
+├── db_storage/           约 20 个加密库（message/session/contact/sns/favorite/…）
+├── msg/attach/<md5(会话)>/YYYY-MM/Img/*.dat    图片（可用 ./wxr media 解密）
 ├── msg/file/YYYY-MM/                           文件（明文）
 └── msg/video/YYYY-MM/<md5>.mp4                 视频（明文）
 ```
@@ -177,21 +254,17 @@ wxr skill                            # → ~/.cache/wxr/skill.md（当 system pr
 
 ---
 
-## 边界
+## 安全与边界
 
-- 只处理**自己账号**、本机数据
-- 不含发送、不含协议层调用、不含云端接口
-- 解密后的数据是你的隐私：别提交进 git，别传到公共网盘
-- 改签副本记得删，用完换回官方客户端
+- 只处理**自己账号**、本机设备数据；不含云端多槽位登录，不含支付/红包绕过（`mmpay-bin`）。
+- `:8779`（`sendapi`）与 `:8777`（`web`）均默认仅绑定 `127.0.0.1` 且**默认关闭 CORS**；如需跨端口调试或局域网访问，请显式配置 `--cors` 与 `--token`。
+- 配置统一存于 `~/.config/wxr/config.json`（原子 `0600` 写入）；`/api/media/*` 仅允许读取受控目录，越界返回 `403`。
+- 解密后的数据和主密钥是你的隐私：别提交进 git，别外发；CLI 传参统一推荐 `@stdin` / `@env`。
+- 如不需要注入能力了，退出 `WeChat-wxr.app` 换回官方 `/Applications/WeChat.app` 即可。
 
-## 本地收发服务的接口
+## 相关文档
 
-`:8779` 的端点、参数、返回字段、SSE 事件、错误码与 curl 示例都在 [`API.md`](API.md)：
-
-```bash
-make serve-send
-curl -s localhost:8779/health
-curl -s 'localhost:8779/api/events' -N          # 全局实时流
-curl -s -X POST localhost:8779/api/send -H 'Content-Type: application/json' \
-     -d '{"chat":"文件传输助手","text":"hi"}'
-```
+- [`API.md`](API.md)：`:8779` 完整 HTTP / SSE / Webhook / Unix Socket 手册
+- [`WECHATPADPRO_OPTIMIZATION.md`](WECHATPADPRO_OPTIMIZATION.md)：WeChatPadPro API 对标与 `sendapi` 增强方案
+- [`BUILD.md`](BUILD.md)：手动编译参数与架构说明
+- [`RECOVERY.md`](RECOVERY.md)：`.factory` 换钥与恢复复盘

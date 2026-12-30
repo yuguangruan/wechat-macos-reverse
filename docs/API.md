@@ -34,6 +34,8 @@
   --host 127.0.0.1 \
   --port 8779 \
   --token "<可选访问令牌>" \
+  --cors "http://127.0.0.1:5173" \
+  --send-interval-ms 0 \
   --webhook "http://127.0.0.1:9000/wechat-hook" \
   --webhook-secret "<可选HMAC密钥>" \
   --webhook-self-echo
@@ -41,13 +43,19 @@
 
 | CLI 参数 | 对应环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--host` | — | `127.0.0.1` | HTTP 绑定地址（强烈建议只绑定本机 `127.0.0.1`） |
-| `--port` | — | `8779` | HTTP 监听端口 |
+| `--host` | `WXR_SENDAPI_HOST` | `127.0.0.1` | HTTP 绑定地址（强烈建议只绑定本机 `127.0.0.1`） |
+| `--port` | `WXR_SENDAPI_PORT` | `8779` | HTTP 监听端口 |
 | `--token` | `WXR_TOKEN` | 空（不鉴权） | 开启后所有请求必须带 `X-WXR-Token: <TOKEN>` 或 `?token=<TOKEN>`（`/health`、`POST`、`DELETE`、`SSE` 均校验，仅 `/` 控制台 HTML 按同规则放行） |
+| `--cors [ORIGIN]` | `WXR_CORS_ORIGIN` / `WXR_CORS=1` | 空（**默认关闭**） | 显式启用跨域响应头；不带值传 `--cors` 时为 `*` |
+| `--ui` | `WXR_SENDAPI_UI` | `src/wxr/sendapi_ui/` | 覆盖控制台前端目录或 HTML 路径 |
+| `--send-interval-ms` | `WXR_SEND_MIN_INTERVAL_MS` | `0`（关闭） | 可选发送防刷最小间隔（毫秒）；开启后超频返回 `429 RATE_LIMITED` + `Retry-After`（`dry=true` 与幂等命中不限流） |
 | `--webhook` | `WXR_WEBHOOK` | 空（不启用） | 收到新消息时异步 `POST` JSON 的接收地址，多个 URL 用英文逗号 `,` 分隔 |
-| `--webhook-secret` | `WXR_WEBHOOK_SECRET` | 空（不签名） | Webhook 请求体 HMAC-SHA256 签名密钥，设置后附加 `X-WXR-Signature: sha256=<hex>` |
+| `--webhook-secret` | `WXR_WEBHOOK_SECRET` | 空（不签名） | Webhook HMAC-SHA256 签名密钥，设置后附加 `X-WXR-Signature`（v1）与 `X-WXR-Signature-V2`（v2） |
 | `--webhook-self-echo` | `WXR_WEBHOOK_SELF_ECHO` | `false` | 设 `--webhook-self-echo` 或环境变量 `1`/`true`/`yes` 时，自己发出的消息也会推给 Webhook；默认仅推对方消息 |
+| — | `WXR_ENABLE_QUOTE_CGI` | `false` | 设为 `1`/`true`/`yes` 时，允许 `/api/send` 通过 `sendappmsg` Raw-PB 尝试实验性引用回复 |
 | — | `WXR_AGENT_SOCK` | 自动探测 | 指定 `wxagent.sock` 路径。未设置时自动探测 `~/Library/Containers/com.tencent.xinWeChat/Data/tmp/wxagent.sock` 与 `$TMPDIR/wxagent.sock` 中可连接或最新修改者 |
+
+> **请求体上限**：HTTP JSON 请求体最大允许 `16 MB`（超限或负 `Content-Length` 返回 `400`）。
 
 ### 0.2 免密钥 vs 需密钥能力对照
 
@@ -66,11 +74,13 @@
 
 ### 0.3 全局响应格式与 HTTP / Agent 状态码
 
-- **统一 JSON 响应头**：`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`。
+- **统一 JSON 响应头**：`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`、`X-Request-ID: <id>`（读取并校验入站 `X-Request-ID`，缺失或非法时自动生成 `req-<12位hex>`；每次请求独立重置，兼容 HTTP/1.1 Keep-Alive）。
+- **JSON 追踪字段**：所有字典 JSON 响应自动附带 `"request_id"`（不覆盖已有值）；`429` / `503` 响应附加 `Retry-After` HTTP 头与 `"retry_after_seconds"`（`429` 另附 `"retry_after_ms"`）。
 - **底层 CGI 接口通用返回信封**（所有底层 Raw-PB 封装接口均包含以下基础字段）：
   ```json
   {
     "ok": true,
+    "request_id": "req-a1b2c3d4e5f6",
     "task_id": 128,
     "err_type": 0,
     "err_code": 0,
@@ -89,19 +99,22 @@
   - `ret` / `base_err`：微信服务端 `BaseResponse.Ret` 与错误文案（`0` 表示业务成功）；
   - `parsed`：`wxagent` 内置零依赖 Protobuf 解码器自动还原出的字段树（`f<field_number>`，可阅读全部嵌套字符串、varint 和子消息）；
   - `resp_b64`：服务端原始响应 Protobuf 二进制字节的 Base64（可用自定义 `.proto` 或 Python 进一步精确解析）。
-- **错误响应格式**：`{"ok": false, "code": <int>, "error": "<可读原因>", ...}`
+- **错误响应格式**：`{"ok": false, "code": <int>, "error_code": "<STRING>", "error": "<可读原因>", "request_id": "<id>", ...}`
 
-| `code` | HTTP 状态码 | 含义 | 常见原因与排查 |
-|---:|---:|---|---|
-| `0` | `200` | 成功 | — |
-| `1` | `400` | 参数错误 | 缺必填字段、`via`/`mode` 非法、Webhook URL 非法、请求体非合法 JSON |
-| `2` | `404` | 未找到 | 接口路径不存在，或 UI 模式未定位到目标视图/输入框 |
-| `3` | `409` | 前置状态未就绪 | 微信未登录（`self_wxid` 为空），或调用 DB 接口前未运行 `wxr init` |
-| `4` | `500` | 底层/服务端失败 | 微信 CGI 返回非零 `err_type`/`err_code`/`ret`，或核心调用返回 0 |
-| `5` | `502` | Agent 响应异常 | Socket 无响应或返回非 JSON |
-| `6` | `409` | 二进制特征未解析 | 微信版本变动导致偏移失效，请运行 `./build/wxprobe` 诊断 |
-| `7` | `503` | Agent 未连接 | `WeChat-wxr.app` 未启动，或 `wxagent.dylib` 未注入、`wxagent.sock` 不存在 |
-| — | `401` | 鉴权失败 | 启动了 `--token`，但请求未带匹配的 `X-WXR-Token` 或 `?token=` |
+| `code` | HTTP 状态码 | `error_code` | 含义 | 常见原因与排查 |
+|---:|---:|---|---|---|
+| `0` | `200` | — | 成功 | — |
+| `1` | `400` | `BAD_REQUEST` | 参数错误 | 缺必填字段、`via`/`mode` 非法、Webhook URL 非法、请求体非合法 JSON 或超 16 MB |
+| `2` | `404` | `NOT_FOUND` | 未找到 | 接口路径不存在，或 UI 模式未定位到目标视图/输入框 |
+| `3` | `409` | `CONFLICT` / `IDEMPOTENCY_CONFLICT` | 状态冲突 | 微信未登录、未运行 `wxr init`，或 `client_request_id` 被不同载荷占用 |
+| `4` | `500` | `INTERNAL_ERROR` | 底层/服务端失败 | 微信 CGI 返回非零 `err_type`/`err_code`/`ret`，或核心调用返回 0 |
+| `5` | `502` | `BAD_GATEWAY` | Agent 响应异常 | Socket 无响应或返回非 JSON |
+| `6` | `409` | `RESOLVE_FAILED` | 二进制特征未解析 | 微信版本变动导致偏移失效，请运行 `./build/wxprobe` 诊断 |
+| `7` | `503` | `AGENT_UNAVAILABLE` | Agent 未连接 | `WeChat-wxr.app` 未启动，或 `wxagent.sock` 不存在（附 `Retry-After: 2`） |
+| — | `401` | `UNAUTHORIZED` | 鉴权失败 | 启动了 `--token`，但请求未带匹配的 `X-WXR-Token` 或 `?token=` |
+| — | `403` | `INTERNAL_ERROR` | 禁止访问 | `/api/media/*` 读取或输出路径越出受控目录 |
+| — | `422` | `UNPROCESSABLE_ENTITY` / `QUOTE_NOT_ENABLED` | 无法处理 | 传了 `reply_to` 但未显式开启 `quote_fallback: true` / `quote_mode` / `WXR_ENABLE_QUOTE_CGI=1` |
+| — | `429` | `RATE_LIMITED` | 触发限流 | 超过 `--send-interval-ms` 间隔限制（附 `Retry-After`、`retry_after_seconds`、`retry_after_ms`） |
 
 ---
 
@@ -122,7 +135,8 @@
 | 实时推送 | `GET` | `/api/sync/status` | 实时总线 `_SYNC_HUB` 与 `sync_hook` 状态 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
 | 实时推送 | `GET` | `/api/sync/recent` | 非阻塞拉取 `newsync` 内存队列最近消息 | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
 | 实时推送 | `POST` | `/api/sync/hook` | 启用/停用进程内 `newsync` Hook | 免密钥 | [§3.5](#35-get-apisyncstatus--post-apisynchook--get-apisyncrecent) |
-| 消息互动 | `POST` | `/api/send` | `CoSendTextMessage` / `newsendmsg` (`522`) / UI | 免密钥 | [§4.1](#41-post-apisend发送文本消息) |
+| 消息互动 | `POST` | `/api/send` | `CoSendTextMessage` / `newsendmsg` (`522`) / UI（含幂等、限流、分片、群 `@`、引用） | 免密钥 | [§4.1](#41-post-apisend发送文本消息) |
+| 消息互动 | `POST` | `/api/send/batch` | 批量预校验发送（默认上限 20 / 硬上限 50） | 免密钥 | [§4.1b](#41b-post-apisendbatch批量发送) |
 | 消息互动 | `POST` | `/api/revoke` | `batchrevokemsg` (`24609`) / `revokemsg` (`594`) | 免密钥 | [§4.2](#42-post-apirevoke撤回消息) |
 | 消息互动 | `POST` | `/api/pat` | `sendpat` (`849`) | 免密钥 | [§4.3](#43-post-apipat拍一拍) |
 | 好友/群/搜索 | `GET` `POST` | `/api/friends` | `initcontact` (`851`) + `batchgetcontactbriefinfo` (`945`) | 免密钥 | [§5.1](#51-get--post-apifriends在线直拉好友--群列表--公众号--在线模糊搜索) |
@@ -215,28 +229,36 @@ curl -s http://127.0.0.1:8779/api/resolve
 
 ### 3.2 `GET /api/events`（SSE 实时消息流）
 
-- **Query 参数：**
+- **Query 参数 / 请求头：**
   | 参数 | 类型 | 默认值 | 说明 |
   |---|---|---|---|
   | `mode` | string | `"auto"` | `"sync"`：强制走 `newsync` 实时流（**免 SQLite 密钥**）；`"db"`：强制走本地数据库轮询（需 `wxr init`）；`"auto"`：Agent 在线且 `sync_hook` 正常时自动走 `"sync"`，否则回落 `"db"` |
   | `chat` | string | 空（推送全部会话） | 仅接收指定会话；`"sync"` 模式下会匹配 `chat`、`from_user` 或 `to_user`；`"db"` 模式支持传入 `wxid`、群 ID、备注或群名 |
+  | `after_seq` / `Last-Event-ID` | int | `0` | **SSE 断点续传游标**（`mode=sync`，基于 512 条有界环形缓冲）：优先读 `after_seq` Query，其次读请求头 `Last-Event-ID`；连接后自动补发 `seq > after_seq` 且匹配 `chat` 的事件 |
   | `seconds` | float | `600`（`sync`）/ `300`（`db`） | 单条 SSE 连接最长保持时间（秒） |
 
 - **SSE 数据帧协议：**
   - `Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-store`、`Connection: close`。
   - **首帧握手（`mode=sync`）**：
     ```text
-    data: {"type": "hello", "mode": "newsync", "hooked": true, "seq": 9, "chat": ""}
+    data: {"type": "hello", "mode": "newsync", "hooked": true, "seq": 9, "chat": "", "after_seq": 7, "resumed": true, "gap": false, "earliest_seq": 1, "replayed": 2}
     ```
+    - `resumed`: `after_seq > 0` 且缓冲未断档时为 `true`；
+    - `gap`: 请求游标早于环形缓冲最旧序号（发生断档）时为 `true`；
+    - `earliest_seq`: 当前可回放的最小 `seq`；`replayed`: 本次即将补发的条数。
   - **首帧握手（`mode=db` 未指定 `chat` / 指定 `chat`）**：
     - 未指定 `chat`：`data: {"type": "hello", "sessions": 120}`
     - 指定 `chat`：`data: {"type": "hello", "chat": "wxid_xxx", "last_id": 4567}`
-  - **新消息帧**：`data: <JSON>\n\n`（字段定义见 [§3.4](#34-webhook-投递格式超时重试与-hmac-验签示例)）。
+  - **新消息帧**：`mode=sync` 的 `type="message"` 帧先输出标准 `id: <seq>\n`，再输出 `data: <JSON>\n\n`（字段定义见 [§3.4](#34-webhook-投递格式超时重试与-hmac-验签示例)）。
   - **心跳与结束**：`sync` 模式每 `15s` 无消息时输出 `: keepalive\n\n`；连接超时结束时输出 `: bye\n\n`。
 
 ```bash
 # 免 SQLite 密钥实时监听全部会话新消息
 curl -N "http://127.0.0.1:8779/api/events?mode=sync&seconds=3600"
+
+# 断线续传（支持 Query 或 Last-Event-ID 头）
+curl -N "http://127.0.0.1:8779/api/events?mode=sync&after_seq=10"
+curl -N -H "Last-Event-ID: 10" "http://127.0.0.1:8779/api/events?mode=sync"
 
 # 仅监听指定群聊实时新消息
 curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
@@ -244,12 +266,14 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
 
 ### 3.3 `GET / POST / DELETE /api/webhook`（Webhook 配置管理）
 
-1. **`GET /api/webhook`**：查看当前 Webhook 列表、签名配置、累计统计和 `_SYNC_HUB` 状态。
+1. **`GET /api/webhook`**：查看当前 Webhook 列表、事件过滤、签名配置、最近 50 条脱敏投递记录（`recent_deliveries`，已剥离 URL query/userinfo，不存 `secret` 或消息正文）、累计统计和 `_SYNC_HUB` 状态。
    ```json
    {
      "ok": true,
+     "request_id": "req-a1b2c3d4e5f6",
      "enabled": true,
      "urls": ["http://127.0.0.1:9000/wechat-hook"],
+     "events": ["*"],
      "has_secret": true,
      "self_echo": false,
      "stats": {
@@ -259,10 +283,26 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
        "last_status": 200,
        "last_error": ""
      },
+     "recent_deliveries": [
+       {
+         "delivery_id": "dlv-9f3c1a2b4d5e",
+         "ts": 1798102600,
+         "url": "http://127.0.0.1:9000/wechat-hook",
+         "event": "message",
+         "seq": 12,
+         "ok": true,
+         "status": 200,
+         "error": "",
+         "attempts": 1,
+         "elapsed_ms": 14
+       }
+     ],
      "sync": {
        "running": true,
        "hooked": true,
        "seq": 12,
+       "buffered": 12,
+       "earliest_seq": 1,
        "subscribers": 1,
        "self_wxid": "wxid_self",
        "last_error": ""
@@ -276,6 +316,7 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
      |---|---|---:|---|
      | `url` | string / string[] | 与 `urls` 二选一 | 单个 URL（或逗号分隔的多个 URL） |
      | `urls` | string[] | 与 `url` 二选一 | URL 字符串数组（去重保留顺序；全部必须满足 `http://` 或 `https://` 且含域名/端口） |
+     | `events` | string / string[] | 否 | 事件过滤白名单（兼容别名 `message_types`、`messageTypes`；默认 `["*"]`）。可选匹配项：`*`、`event["type"]`、`sync_message`、`chat_kind`（`group`/`private`/`official`/`system`）、`msg_type:<N>`、`kind` 小写；非法类型返回 `400` |
      | `secret` | string | 否 | HMAC-SHA256 签名密钥；不传则保持原值，传 `""` 则取消签名 |
      | `self_echo` | bool | 否 | 是否推送本账号自己发出的消息（默认 `false`） |
    - **异常响应**：若任意 URL 格式不合法，返回 HTTP `400` `{"ok": false, "error": "非法 webhook URL: ..."}`。
@@ -287,14 +328,19 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
 ### 3.4 Webhook 投递格式、超时重试与 HMAC 验签示例
 
 - **投递规则**：
-  - 使用 4 线程 `ThreadPoolExecutor` 异步投递，不阻塞 `newsync` 采集循环；
-  - 单次 HTTP `POST` 超时 **8.0 秒**；
+  - 使用 4 线程 `ThreadPoolExecutor` 异步投递，不阻塞 `newsync` 采集循环；服务停止时调用 `_WEBHOOK.shutdown()`；
+  - 单次 HTTP `POST` 超时 **8.0 秒**；内置 `_SafeWebhookRedirect` 防护，拒绝重定向到非 `http(s)` 或本机/内网链路本地地址；
   - 接收端返回任意 `2xx` 视为成功；返回 `4xx` 直接记录失败不再重试；若发生连接超时/网络异常或返回 `5xx`，等待 **0.3 秒** 后自动重试 **1 次**；
   - 请求头固定携带：
     - `Content-Type: application/json; charset=utf-8`
     - `User-Agent: wxr-sendapi/1`
     - `X-WXR-Event: message`
-    - `X-WXR-Signature: sha256=<64位小写HMAC-SHA256十六进制摘要>`（配置 `secret` 时附带，签名原文为 UTF-8 编码后的完整 HTTP Body 字节）。
+    - `X-WXR-Delivery: <delivery_id>`（如 `dlv-...`）
+    - `X-WXR-Timestamp: <unix_seconds>`
+    - `X-WXR-Timestamp-Ms: <unix_ms>`
+    - `X-WXR-Signature: sha256=<64位小写HMAC-SHA256十六进制摘要>`（v1，配置 `secret` 时附带，签名原文为完整 HTTP Body 字节）
+    - `X-WXR-Signature-Version: v2`（配置 `secret` 时附带）
+    - `X-WXR-Signature-V2: sha256=<64位小写HMAC-SHA256十六进制摘要>`（v2，签名原文为 `f"{ts_ms}.{delivery_id}.".encode("utf-8") + raw_body_bytes`，用于防重放校验）
 
 - **消息事件 JSON Schema（Webhook POST Body 与 SSE `mode=sync` 完全一致）：**
   ```json
@@ -317,7 +363,20 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
     "mine": false,
     "text": "下午三点开会",
     "raw_content": "wxid_member01:\n下午三点开会",
-    "push_content": "张三: 下午三点开会"
+    "push_content": "张三: 下午三点开会",
+    "chat_kind": "group",
+    "reply_context": {
+      "chat": "123456@chatroom",
+      "chat_kind": "group",
+      "msg_id": 1631208726,
+      "new_msg_id": "8287051121387889586",
+      "msg_seq": 826879956,
+      "msg_type": 1,
+      "create_time": 1798102494,
+      "from_user": "123456@chatroom",
+      "sender": "wxid_member01",
+      "sender_name": "张三"
+    }
   }
   ```
 
@@ -342,6 +401,9 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
   | `text` | string | 剥离群前缀后的纯正文（或 XML 原文） |
   | `raw_content` | string | `AddMsg.Content` 未加工原始全文 |
   | `push_content` | string | 微信通知栏摘要（如 `"张三: 下午三点开会"`） |
+  | `chat_kind` | string | 会话分类：`group` / `private` / `official` / `system` |
+  | `reply_context` | object | 可直接透传给 `/api/send` 的 `reply_to` / `reply_context`；其中 `new_msg_id` 以**字符串**返回，规避 JS 53 位精度丢失 |
+  | `event_meta` | object（可选） | 安全轻量正则提取的提示（零外部实体解析）：如 `msg_type=49` 的 `subtype`（`quote`/`file`/`link`/`miniprogram`）与 `app_type` / 截断 `title`，`msg_type=37` 的 `friend_request`，`msg_type=42` 的 `contact_card` |
 
 - **Webhook 接收端验签示例（Python / Node.js）：**
   ```python
@@ -386,27 +448,56 @@ curl -N "http://127.0.0.1:8779/api/events?mode=sync&chat=123456@chatroom"
   | `dry` | bool | 否 | `false` | 干跑探测：只检查目标路由与句柄是否就绪，**不真实发送** |
   | `switch_chat` | bool | 否 | `via != "core"` | 仅 UI 路线有效：发送前是否通过 `Cmd+F` 搜索并切换聊天会话 |
   | `action` | int | 否 | `0` | 仅 UI `slot` 路线透传给 `ChatInputView::Send(action)` 的整型参数 |
+  | `client_request_id` | string | 否 | `""` | 幂等去重键（允许 `[A-Za-z0-9._:-]{1,128}`；600s / 1024 条内存 TTL 缓存）。同键同参返回 `deduplicated: true`，同键异参返回 `409 IDEMPOTENCY_CONFLICT` |
+  | `at_list` / `mentions` | string[] | 否 | `[]` | 群聊 `@` 提及 `wxid` 列表（支持 `notify@all`）；仅限 `...@chatroom`。自动构造 `<msgsource><atuserlist>...</atuserlist></msgsource>` 并在 `via="core"` 时自动切换为 `cgi` |
+  | `reply_to` / `reply_context` | string / int / object | 否 | — | 引用回复目标（传入 64 位 `new_msg_id` 或事件中的 `reply_context` 对象）。默认安全返回 `422 QUOTE_NOT_ENABLED`（不静默伪造）；需显式配合 `quote_fallback`/`quote_mode` 或 `WXR_ENABLE_QUOTE_CGI=1` |
+  | `quote_mode` | string | 否 | `""` | 可选 `""`、`prefix`、`rawcgi`（`cgi` 同义校验分支） |
+  | `quote_fallback` | bool | 否 | `false` | 显式允许降级为文本引用前缀发送（`quote_applied: "text_prefix"`） |
+  | `quote_content` | string | 否 | `""` | 可选被引用消息正文摘要 |
+  | `split_long` | bool | 否 | `false` | 开启长文本安全自动分片（按 `\n\n`→`\n`→句读→空白切分；`at_list`/`msg_source` 仅附着首片；24,000 UTF-8 字节硬上限；失败即停不自动重试） |
+  | `max_chars` | int | 否 | `2000` | 分片单块字符上限（范围 `100..8000`） |
 
 - **`curl` 与返回示例：**
   ```bash
   curl -s -X POST http://127.0.0.1:8779/api/send \
     -H 'Content-Type: application/json' \
-    -d '{"wxid":"filehelper","text":"hello from cgi","via":"cgi"}'
+    -d '{"wxid":"filehelper","text":"hello from cgi","via":"cgi","client_request_id":"demo-001"}'
   ```
   ```json
   {
     "ok": true,
+    "request_id": "req-a1b2c3d4e5f6",
     "via": "cgi",
     "task_id": 104,
     "wxid": "filehelper",
+    "chat_kind": "private",
     "msg_id": 1631208800,
     "new_msg_id": 702216530442881701,
+    "new_msg_id_str": "702216530442881701",
     "create_time": 1798100442,
+    "client_request_id": "demo-001",
+    "deduplicated": false,
     "ret": 0,
     "receipt": null
   }
   ```
+  > 附加统一响应字段：`chat_kind`、`new_msg_id_str`（字符串防 JS 精度丢失）、`client_request_id`、`deduplicated`、`at_list`（发送时）、`quote_applied`（`none`/`text_prefix`/`rawcgi`）、`chunked`/`chunk_count`/`chunks`（分片时）、`request_id`。
   > `receipt` 说明：`true` 表示已在本地 DB 回查到落库记录；`false` 表示 2.5s 内未查到；`null` 表示未配置 `wxr init` 密钥（不代表发送失败）。
+
+### 4.1b `POST /api/send/batch`（批量发送）
+先对整批 `items` 执行全量参数预校验（**任一项非法则整批返回 `400` 且含 `invalid_index`，零发送**），通过后再逐条执行发送。
+
+- **JSON Body：**
+  | 字段 | 类型 | 必填 | 默认值 | 说明 |
+  |---|---|---:|---|---|
+  | `items` | object[] | 是 | — | 每项同 `/api/send` 参数结构（非空数组） |
+  | `max_items` | int | 否 | `20` | 单批条数上限（自动钳位到 `1..50`） |
+  | `delay_ms` | int | 否 | `0` | 相邻两条非 `dry` 发送之间的间隔毫秒（范围 `0..5000`） |
+  | `stop_on_error` | bool | 否 | `false` | 遇到首条失败后是否停止后续发送 |
+  | `via` / `dry` / `split_long` / `max_chars` / `quote_fallback` / `quote_mode` | 各自类型 | 否 | — | 批量默认值（可被单项覆盖） |
+
+- **返回结构**：`{"ok": <全部成功>, "total": N, "succeeded": S, "failed": F, "items": [{"index": 0, ...}, ...], "request_id": "..."}`。
+- **MCP 工具**：`src/wxr/mcp.py` 同步提供升级版 `wx_send_text` 与 `wx_send_batch`（调用前逐项校验 `--allow-chats`）。
 
 ### 4.2 `POST /api/revoke`（撤回消息）
 默认调用 `/cgi-bin/micromsg-bin/batchrevokemsg`（`cmdid=24609`）；传 `"batch": false` 时调用 `/cgi-bin/micromsg-bin/revokemsg`（`cmdid=594`）。
@@ -917,6 +1008,7 @@ while True:
   - JSON Body：`{"path": "..."}` / `{"md5": "..."}` / `{"svr_id": ...}` / `{"data_b64": "..."}`（可选 `decode_wxgf`、`xor_key`、`aes_key`、`return_b64`）。返回解码后的 `output` 路径、`format`、`mime` 与可选 `output_b64`。
 - **`GET /api/media/file?path=...`**（同样支持 `?md5=...` 或 `?svr_id=...`）
   - 直接按二进制流返回解码后的图片、`WAV` 音频或 `.mp4` 视频（`image/jpeg`、`image/png`、`image/gif`、`audio/wav`、`video/mp4`）。
+  - **路径安全限制**：`path` 与 `out_path` 必须位于受控媒体/缓存目录内，越界路径（如 `/etc/passwd`、`/tmp/*`）返回 HTTP `403`。
 - **CLI & MCP**：`./wxr media keys|inspect|decode|voice|lookup`，MCP 只读工具 `wx_decode_media`。
 
 ---
